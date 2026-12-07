@@ -28,7 +28,8 @@ export function num(v: Num, digits = 0, unit = ''): string {
 export const pct = (v: Num, digits = 0): string => (ok(v) ? `${nf(digits).format(v)}%` : DASH);
 export const temp = (v: Num): string => num(v, 0, '°C');
 export const watts = (v: Num): string => num(v, ok(v) && v < 10 ? 1 : 0, 'W');
-export const rpm = (v: Num): string => num(v, 0, 'RPM');
+/** Ventoinha: 0 RPM é leitura real (GPUs com modo zero-RPM param a ventoinha em repouso). */
+export const rpm = (v: Num): string => (v === 0 ? '0 RPM (parado)' : num(v, 0, 'RPM'));
 export const fps = (v: Num): string => num(v, 0);
 export const ms = (v: Num): string => num(v, 1, 'ms');
 

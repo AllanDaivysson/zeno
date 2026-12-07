@@ -13,6 +13,11 @@ describe('format', () => {
     expect(f.timeAgo(undefined)).toBe('—');
   });
 
+  it('ventoinha parada (zero-RPM) não vira traço', () => {
+    expect(f.rpm(0)).toBe('0 RPM (parado)');
+    expect(f.rpm(1450.4)).toBe('1.450 RPM');
+  });
+
   it('formata números em pt-BR', () => {
     expect(f.pct(37.4)).toBe('37%');
     expect(f.pct(37.46, 1)).toBe('37,5%');
