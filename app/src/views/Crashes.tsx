@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronRight, KeyRound, RotateCw, ShieldCheck, Sparkles } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Markdown } from '../components/Markdown';
 import { AsyncView, Badge, Btn, Card, ErrorBox, Loading, Pill } from '../components/ui';
 import { ServiceError, errorMessage } from '../lib/client';
@@ -24,9 +24,19 @@ const SEVERITY: Record<Severity, { level: 'critical' | 'warning' | 'accent'; lab
   info: { level: 'accent', label: 'Informativo' }
 };
 
+// Tolerante a valores novos vindos do serviço (não derruba a tela).
+const severityOf = (s: string): (typeof SEVERITY)[Severity] => SEVERITY[s as Severity] ?? SEVERITY.info;
+const kindLabel = (k: string): string => KIND_LABEL[k as CrashKind] ?? 'Evento';
+
+/** Códigos em que tentar de novo não adianta sem o usuário mudar algo. */
+const AI_NO_RETRY = new Set(['ai_invalid_key', 'ai_not_configured', 'ai_refused']);
+
 function AiExplain({ crash }: { crash: CrashEvent }) {
   const { client, settings, setTab } = useApp();
   const [state, setState] = useState<{ loading: boolean; markdown?: string; error?: string; code?: string }>({ loading: false });
+  // Ao trocar de crash com uma análise em andamento, a resposta antiga não pode cair no novo.
+  const currentId = useRef(crash.id);
+  currentId.current = crash.id;
 
   useEffect(() => setState({ loading: false }), [crash.id]);
 
@@ -43,14 +53,16 @@ function AiExplain({ crash }: { crash: CrashEvent }) {
   }
 
   const run = async (): Promise<void> => {
+    const id = crash.id;
     setState({ loading: true });
     try {
-      const r = await client.request('crashes.explainAi', { id: crash.id });
-      setState({ loading: false, markdown: r.markdown });
+      const r = await client.request('crashes.explainAi', { id });
+      if (currentId.current === id) setState({ loading: false, markdown: r.markdown });
     } catch (e) {
-      setState({ loading: false, error: errorMessage(e), code: e instanceof ServiceError ? e.code : undefined });
+      if (currentId.current === id) setState({ loading: false, error: errorMessage(e), code: e instanceof ServiceError ? e.code : undefined });
     }
   };
+  const noRetry = state.code != null && AI_NO_RETRY.has(state.code);
 
   return (
     <div className="stack" style={{ gap: 12 }}>
@@ -63,7 +75,7 @@ function AiExplain({ crash }: { crash: CrashEvent }) {
       ) : null}
       {state.loading ? <Loading text="Consultando o Claude com os dados do seu PC (pode levar até um minuto)…" /> : null}
       {state.error ? (
-        <ErrorBox message={state.error} onRetry={state.code === 'ai_invalid_key' || state.code === 'ai_not_configured' ? undefined : run} />
+        <ErrorBox message={state.error} onRetry={noRetry ? undefined : run} />
       ) : null}
       {state.code === 'ai_invalid_key' || state.code === 'ai_not_configured' ? (
         <div>
@@ -90,13 +102,13 @@ function AiExplain({ crash }: { crash: CrashEvent }) {
 function Detail({ crash }: { crash: CrashEvent }) {
   const [raw, setRaw] = useState(false);
   useEffect(() => setRaw(false), [crash.id]);
-  const sev = SEVERITY[crash.severity];
+  const sev = severityOf(crash.severity);
   return (
     <Card className="detail">
       <div className="row" style={{ marginBottom: 8 }}>
         <Badge level={sev.level}>{sev.label}</Badge>
         <span className="sub">
-          {KIND_LABEL[crash.kind]} · {f.dateTime(crash.time)} ({f.timeAgo(crash.time)})
+          {kindLabel(crash.kind)} · {f.dateTime(crash.time)} ({f.timeAgo(crash.time)})
         </span>
       </div>
       <h1>{crash.title}</h1>
@@ -219,7 +231,7 @@ export function Crashes() {
                   <button key={e.id} className="list-item" role="option" aria-selected={current?.id === e.id} onClick={() => setSelected(e.id)}>
                     <span className="li-title">{e.title}</span>
                     <span className="li-meta">
-                      <Badge level={SEVERITY[e.severity].level}>{KIND_LABEL[e.kind]}</Badge>
+                      <Badge level={severityOf(e.severity).level}>{kindLabel(e.kind)}</Badge>
                       <span>{f.dateTime(e.time)}</span>
                     </span>
                   </button>
