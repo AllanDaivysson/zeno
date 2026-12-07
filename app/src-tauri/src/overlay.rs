@@ -226,6 +226,23 @@ fn show_without_focus<R: Runtime>(win: &WebviewWindow<R>) {
     let _ = win.show();
 }
 
+/// Esconde o overlay. No Windows usa `ShowWindow(SW_HIDE)` direto: a janela foi mostrada por
+/// `ShowWindow` (sem passar pelo tao), então o `hide()` do Tauri achava que ela já estava oculta
+/// e não fazia nada — o overlay ficava na tela.
+#[cfg(windows)]
+fn hide_window<R: Runtime>(win: &WebviewWindow<R>) {
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    match win.hwnd() {
+        Ok(hwnd) => unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        },
+        Err(_) => {
+            let _ = win.hide();
+        }
+    }
+}
+
+#[cfg(not(windows))]
 fn hide_window<R: Runtime>(win: &WebviewWindow<R>) {
     let _ = win.hide();
 }
