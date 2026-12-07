@@ -1,7 +1,7 @@
 import { AlertTriangle, CheckCircle2, Cpu, Download, HardDrive, MonitorCog, Network, Package, ScanSearch, Speaker, XCircle } from 'lucide-react';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Badge, Btn, Card, Empty, ErrorBox, LOOKS, PIcon, Pill, UHead, Waiting } from '../components/ui';
-import { errorMessage } from '../lib/client';
+import { ServiceError, errorMessage } from '../lib/client';
 import * as f from '../lib/format';
 import { useApp } from '../state';
 import type { DriverCategory, DriverDevice, DriverInstallResult, DriverUpdate, DriversProgress } from '../types';
@@ -57,6 +57,8 @@ function InstallModal({
   const [progress, setProgress] = useState<DriversProgress | null>(null);
   const [results, setResults] = useState<DriverInstallResult[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** O serviço abortou porque o ponto de restauração falhou (nada foi instalado). */
+  const [restoreFailed, setRestoreFailed] = useState(false);
 
   useEffect(() => client.subscribe('drivers.progress', setProgress), [client]);
 
@@ -68,16 +70,19 @@ function InstallModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [phase, onClose]);
 
-  const install = async (): Promise<void> => {
+  const install = async (createRestorePoint: boolean): Promise<void> => {
     setPhase('installing');
     setError(null);
+    setRestoreFailed(false);
+    setResults(null);
     setProgress(null);
     try {
-      const r = await client.request('drivers.install', { updateIds: updates.map((u) => u.update.updateId), createRestorePoint: restorePoint });
+      const r = await client.request('drivers.install', { updateIds: updates.map((u) => u.update.updateId), createRestorePoint });
       setResults(r.results);
       onDone(r.results);
     } catch (e) {
       setError(errorMessage(e));
+      setRestoreFailed(e instanceof ServiceError && e.code === 'restore_point_failed');
     }
     setPhase('done');
   };
@@ -118,7 +123,7 @@ function InstallModal({
             </div>
             <div className="modal-foot">
               <Btn onClick={onClose}>Cancelar</Btn>
-              <Btn variant="primary" onClick={install}>
+              <Btn variant="primary" onClick={() => void install(restorePoint)} autoFocus>
                 <Download size={14} /> Instalar
               </Btn>
             </div>
@@ -131,8 +136,9 @@ function InstallModal({
           </>
         ) : (
           <>
-            <h2 id="install-title">Resultado</h2>
+            <h2 id="install-title">{restoreFailed ? 'Ponto de restauração não criado' : 'Resultado'}</h2>
             {error ? <ErrorBox message={error} /> : null}
+            {restoreFailed ? <p className="help">Nada foi instalado. Você pode continuar sem o ponto de restauração ou cancelar e ativar a Proteção do Sistema do Windows antes.</p> : null}
             {results?.map((r) => (
               <div className="result" key={r.updateId}>
                 {r.ok ? <CheckCircle2 size={18} className="ok-ink" /> : <XCircle size={18} className="err-ink" />}
@@ -152,9 +158,18 @@ function InstallModal({
               </div>
             ) : null}
             <div className="modal-foot">
-              <Btn variant="primary" onClick={onClose}>
-                Fechar
-              </Btn>
+              {restoreFailed ? (
+                <>
+                  <Btn onClick={onClose}>Cancelar</Btn>
+                  <Btn variant="primary" onClick={() => void install(false)} autoFocus>
+                    <Download size={14} /> Continuar sem ponto de restauração
+                  </Btn>
+                </>
+              ) : (
+                <Btn variant="primary" onClick={onClose} autoFocus>
+                  Fechar
+                </Btn>
+              )}
             </div>
           </>
         )}
@@ -171,7 +186,8 @@ function DeviceRow({ d, selected, onToggle }: { d: DriverDevice; selected: Set<s
         <div style={{ minWidth: 0 }}>
           <div className="device-name">{d.deviceName}</div>
           <div className="device-meta">
-            {d.manufacturer || 'Fabricante desconhecido'} · versão {d.installedVersion || '—'} · {d.installedDate ? `de ${f.dateOnly(d.installedDate)}` : 'data desconhecida'}
+            {d.manufacturer || 'Fabricante desconhecido'} · versão instalada {d.installedVersion || '—'}
+            {d.installedDate ? ` · de ${f.dateOnly(d.installedDate)}` : ''}
           </div>
         </div>
         <Badge level={st.level}>{st.label}</Badge>
@@ -190,7 +206,7 @@ function DeviceRow({ d, selected, onToggle }: { d: DriverDevice; selected: Set<s
               {u.sizeMb != null ? ` · ${f.mb(u.sizeMb)}` : ''}
             </div>
           </div>
-          {u.recommended ? <Badge level="accent">Recomendado</Badge> : null}
+          {u.recommended ? <Badge level="accent">Recomendado</Badge> : u.source === 'winget' ? <Badge level="neutral">Opcional</Badge> : null}
         </label>
       ))}
     </div>
@@ -200,7 +216,8 @@ function DeviceRow({ d, selected, onToggle }: { d: DriverDevice; selected: Set<s
 export function Drivers() {
   const { running, driversScan, setDriversScan, driversScanning: scanning, driversProgress: progress, driversError: error, scanDrivers } = useApp();
   const [selected, setSelected] = useState<Set<string>>(() => new Set((driversScan?.devices ?? []).flatMap((d) => d.updates.filter((u) => u.recommended).map((u) => u.updateId))));
-  const [modal, setModal] = useState(false);
+  /** Itens fixados ao abrir o modal (a seleção muda quando a instalação termina). */
+  const [modal, setModal] = useState<{ device: DriverDevice; update: DriverUpdate }[] | null>(null);
 
   const scan = async (): Promise<void> => {
     const r = await scanDrivers();
@@ -283,8 +300,8 @@ export function Drivers() {
               return (
                 <Card key={cat.id} className="u-card">
                   <UHead icon={<PIcon icon={cat.icon} look={cat.look} />} title={cat.label} sub={pending ? `${pending} com atualização` : `${list.length} dispositivo(s)`} />
-                  {list.map((d) => (
-                    <DeviceRow key={d.hardwareId + d.deviceName} d={d} selected={selected} onToggle={toggle} />
+                  {list.map((d, i) => (
+                    <DeviceRow key={`${i}:${d.hardwareId}:${d.deviceName}`} d={d} selected={selected} onToggle={toggle} />
                   ))}
                 </Card>
               );
@@ -295,7 +312,7 @@ export function Drivers() {
               <span>
                 <b>{chosen.length}</b> de {all.length} atualização(ões) selecionada(s)
               </span>
-              <Pill primary icon={<Download size={16} />} disabled={!chosen.length || !running} onClick={() => setModal(true)}>
+              <Pill primary icon={<Download size={16} />} disabled={!chosen.length || !running} onClick={() => setModal(chosen)}>
                 Instalar selecionados
               </Pill>
             </div>
@@ -305,8 +322,8 @@ export function Drivers() {
 
       {modal ? (
         <InstallModal
-          updates={chosen}
-          onClose={() => setModal(false)}
+          updates={modal}
+          onClose={() => setModal(null)}
           onDone={(results) => {
             if (driversScan) setDriversScan({ ...driversScan, lastInstall: results });
             setSelected((s) => {
