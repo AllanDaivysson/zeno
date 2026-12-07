@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Anthropic;
 using Anthropic.Exceptions;
 using Anthropic.Models.Beta.Messages;
@@ -12,7 +13,7 @@ namespace Zeno.Service.Crashes;
 /// Explicação de crashes com a API Claude (SDK oficial "Anthropic" para C#).
 /// Usa o endpoint beta para habilitar o fallback de recusa do lado do servidor (Fallbacks = "default").
 /// </summary>
-public sealed class AiExplainer
+public sealed partial class AiExplainer
 {
     public const string Model = "claude-opus-5-5";
     private const string FallbackBeta = "server-side-fallback-2026-07-01";
@@ -22,6 +23,27 @@ public sealed class AiExplainer
     public AiExplainer(SettingsStore settings)
     {
         _settings = settings;
+    }
+
+    // Segmento logo após X:\Users\ (ou equivalentes): o nome da pasta do perfil do usuário.
+    [GeneratedRegex(@"(?<=[A-Za-z]:\\(?:Users|Usuários|Documents and Settings)\\)[^\\/:*?""<>|\r\n]+", RegexOptions.IgnoreCase)]
+    private static partial Regex UserProfileRegex();
+
+    /// <summary>
+    /// Remove do texto enviado à API dados pessoais desnecessários para o diagnóstico: o nome do usuário do Windows
+    /// (em caminhos C:\Users\&lt;nome&gt;\... e solto) e o nome do computador.
+    /// </summary>
+    public static string Redact(string text, string? userName = null, string? machineName = null)
+    {
+        if (string.IsNullOrEmpty(text)) return text;
+        userName ??= Environment.UserName;
+        machineName ??= Environment.MachineName;
+        var r = UserProfileRegex().Replace(text, "<usuário>");
+        if (machineName.Length >= 3)
+            r = Regex.Replace(r, $@"(?<![\w-]){Regex.Escape(machineName)}(?![\w-])", "<computador>", RegexOptions.IgnoreCase);
+        if (userName.Length >= 3)
+            r = Regex.Replace(r, $@"(?<![\w-]){Regex.Escape(userName)}(?![\w-])", "<usuário>", RegexOptions.IgnoreCase);
+        return r;
     }
 
     public static string BuildPrompt(CrashEvent crash, SystemInfo? sys, SensorFrame? now, (double? MaxCpu, double? MaxGpu, int Count)? nearCrash)
@@ -44,14 +66,15 @@ public sealed class AiExplainer
             crash.Time,
             crash.Severity,
             crash.Code,
-            crash.Module,
-            crash.Source,
+            Module = crash.Module != null ? Redact(crash.Module) : null,
+            Source = Redact(crash.Source),
             AnaliseLocal = crash.Summary,
             CausasLocais = crash.Causes,
         }, new JsonSerializerOptions(Json.Options) { WriteIndented = true });
         sb.AppendLine("```json").AppendLine(crashJson).AppendLine("```");
         sb.AppendLine("Texto bruto do evento:");
-        var raw = crash.Raw.Length > 6000 ? crash.Raw[..6000] + "\n[…truncado]" : crash.Raw;
+        var redacted = Redact(crash.Raw);
+        var raw = redacted.Length > 6000 ? redacted[..6000] + "\n[…truncado]" : redacted;
         sb.AppendLine("```").AppendLine(raw).AppendLine("```");
 
         if (sys != null)
@@ -130,6 +153,12 @@ public sealed class AiExplainer
         catch (AnthropicServiceException ex)
         {
             throw new ServiceException("ai_error", "A API Claude está indisponível no momento. Tente novamente mais tarde.", ex);
+        }
+        catch (AnthropicException ex)
+        {
+            // Ex.: resposta inválida (AnthropicInvalidDataException) ou erro de SSE.
+            Log.Warn("API Claude: " + ex.GetType().Name + ": " + ex.Message);
+            throw new ServiceException("ai_error", "Não foi possível obter a explicação da API Claude. Tente novamente mais tarde.", ex);
         }
 
         if (response.StopReason == "refusal")
