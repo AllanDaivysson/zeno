@@ -116,6 +116,14 @@ public sealed class CrashEvent
 
     [JsonIgnore]
     public DateTime TimeUtc { get; init; }
+
+    /// <summary>
+    /// Registros que compõem o evento ("sys-&lt;RecordId&gt;", "app-&lt;RecordId&gt;", "dmp-&lt;arquivo&gt;"). O Id de um evento
+    /// agrupado muda quando chega um registro novo (ex.: o 1001 do WER grava minutos depois do 41/6008), então
+    /// deduplicação de notificações e busca por id usam estas chaves.
+    /// </summary>
+    [JsonIgnore]
+    public IReadOnlyList<string> RecordKeys { get; init; } = Array.Empty<string>();
 }
 
 public sealed record DriverDevice(

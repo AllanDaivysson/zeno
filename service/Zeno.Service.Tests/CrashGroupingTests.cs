@@ -120,4 +120,34 @@ public class CrashGroupingTests
     {
         Assert.Equal(expected, CrashService.IsRelevant(log, provider, id));
     }
+    private sealed class CountingSink : Zeno.Service.Protocol.IMessageSink
+    {
+        public readonly List<object> Messages = new();
+        public void Send(object message) { lock (Messages) Messages.Add(message); }
+    }
+
+    [Fact]
+    public void LateBugCheck1001DoesNotRenotifySameCrashAndOldIdStillResolves()
+    {
+        var sink = new CountingSink();
+        var svc = new CrashService(sink, null);
+        // No boot: 41 (com bugcheck) + 6008 chegam primeiro.
+        var early = CrashService.Build(new[] { Kp41(301, Boot, 0x116), Ev6008(299, Boot.AddSeconds(5), Boot.AddMinutes(-2)) }, Array.Empty<RawDump>());
+        var first = Assert.Single(early);
+        Assert.True(svc.NotifyOnce(first));
+        Assert.Equal("sys-301", first.Id);
+
+        // Minutos depois, o WER grava o 1001 do mesmo crash: o id do evento agrupado passa a ser o do 1001.
+        var bug = new RawEvent("System", "Microsoft-Windows-WER-SystemErrorReporting", 1001, 310, Boot.AddMinutes(3),
+            new object?[] { "0x00000116 (0x1, 0x2, 0x3, 0x4)", "", "abc" }, null);
+        var later = Assert.Single(CrashService.Build(new[] { Kp41(301, Boot, 0x116), Ev6008(299, Boot.AddSeconds(5), Boot.AddMinutes(-2)), bug }, Array.Empty<RawDump>()));
+        Assert.Equal("sys-310", later.Id);
+        Assert.False(svc.NotifyOnce(later));
+        Assert.Single(sink.Messages);
+
+        // O app guardou o id antigo (da notificação): explainAi ainda encontra o evento.
+        var found = svc.Find("sys-301");
+        Assert.NotNull(found);
+        Assert.Equal("sys-310", found!.Id);
+    }
 }

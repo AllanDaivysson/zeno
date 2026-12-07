@@ -75,10 +75,13 @@ public sealed partial class CrashService : IDisposable
     {
         lock (_cacheLock)
         {
-            if (_cache.TryGetValue(id, out var e)) return e;
+            // O id pode ser de uma versão anterior do mesmo evento agrupado (ex.: notificado antes do 1001 chegar):
+            // prefere a versão mais completa (com mais registros).
+            var hit = _cache.Values.Where(x => x.Id == id || x.RecordKeys.Contains(id)).OrderByDescending(x => x.RecordKeys.Count).FirstOrDefault();
+            if (hit != null) return hit;
         }
         // Não está no cache (ex.: serviço reiniciado): reconstrói a lista de 90 dias.
-        return List(90).FirstOrDefault(e => e.Id == id);
+        return List(90).FirstOrDefault(e => e.Id == id || e.RecordKeys.Contains(id));
     }
 
     /// <summary>Inicia os watchers e notifica crashes ocorridos desde a última execução (ex.: tela azul → reinício).</summary>
@@ -125,14 +128,23 @@ public sealed partial class CrashService : IDisposable
         }
     }
 
-    private void NotifyOnce(CrashEvent e)
+    /// <summary>
+    /// Emite "crash.new" uma única vez por crash: se qualquer registro que compõe o evento já foi notificado
+    /// (ex.: 41+6008 no início e o 1001 do mesmo crash minutos depois), só atualiza o cache.
+    /// </summary>
+    internal bool NotifyOnce(CrashEvent e)
     {
+        var keys = e.RecordKeys.Count > 0 ? e.RecordKeys : new[] { e.Id };
         lock (_cacheLock)
         {
-            if (!_notified.Add(e.Id)) return;
             _cache[e.Id] = e;
+            bool already = keys.Any(_notified.Contains) || _notified.Contains(e.Id);
+            foreach (var k in keys) _notified.Add(k);
+            _notified.Add(e.Id);
+            if (already) return false;
         }
         _sink.Emit("crash.new", e);
+        return true;
     }
 
     private void OnEventWritten(object? sender, EventRecordWrittenEventArgs args)
@@ -143,10 +155,17 @@ public sealed partial class CrashService : IDisposable
             if (rec == null) return;
             var raw = ToRaw(rec);
             if (raw == null) return;
-            var built = Build(new[] { raw }, Array.Empty<RawDump>());
+            var key = RecordKey(raw);
+            CrashEvent? grouped = null;
+            if (IsGroupable(raw))
+            {
+                // 41/6008/1001 do mesmo crash chegam separados: monta o evento com os registros vizinhos (e o minidump).
+                grouped = List(2).FirstOrDefault(e => e.RecordKeys.Contains(key));
+            }
+            var built = grouped != null ? new List<CrashEvent> { grouped } : Build(new[] { raw }, Array.Empty<RawDump>());
             foreach (var e in built)
             {
-                Enrich(e);
+                if (grouped == null) Enrich(e);
                 NotifyOnce(e);
             }
             _db?.SetValue("crashes.lastNotifiedUtc", Iso.Now());
@@ -156,6 +175,15 @@ public sealed partial class CrashService : IDisposable
             Log.Error("Erro processando evento em tempo real", ex);
         }
     }
+
+    private static bool IsGroupable(RawEvent r) =>
+        r.Log.Equals("System", StringComparison.OrdinalIgnoreCase)
+        && ((r.EventId == 41 && r.Provider == ProvKernelPower) || (r.EventId == 6008 && r.Provider == ProvEventLog) || (r.EventId == 1001 && r.Provider == ProvBugCheck));
+
+    private static string RecordKey(RawEvent r) =>
+        (r.Log.Equals("Application", StringComparison.OrdinalIgnoreCase) ? "app-" : "sys-") + r.RecordId.ToString(CultureInfo.InvariantCulture);
+
+    private static string DumpKey(RawDump d) => "dmp-" + Path.GetFileNameWithoutExtension(d.Path);
 
     // ------------------------------------------------------------------ leitura
 
@@ -469,10 +497,12 @@ public sealed partial class CrashService : IDisposable
         var time = shutdownAt ?? (g.Dump?.TimeUtc ?? g.Anchor);
         if (shutdownAt == null && g.Dump == null) time = g.Anchor;
 
-        string id = g.Bug1001 != null ? $"sys-{g.Bug1001.RecordId}"
-                  : g.Power41 != null ? $"sys-{g.Power41.RecordId}"
-                  : g.Unexpected6008 != null ? $"sys-{g.Unexpected6008.RecordId}"
-                  : $"dmp-{Path.GetFileNameWithoutExtension(g.Dump!.Path)}";
+        string id = g.Bug1001 != null ? RecordKey(g.Bug1001)
+                  : g.Power41 != null ? RecordKey(g.Power41)
+                  : g.Unexpected6008 != null ? RecordKey(g.Unexpected6008)
+                  : DumpKey(g.Dump!);
+        var keys = new[] { g.Bug1001, g.Power41, g.Unexpected6008 }.Where(r => r != null).Select(r => RecordKey(r!)).ToList();
+        if (g.Dump != null) keys.Add(DumpKey(g.Dump));
 
         if (g.Kind == "bsod")
         {
@@ -497,6 +527,7 @@ public sealed partial class CrashService : IDisposable
                 Causes = kb?.Causes ?? new[] { "Driver com problema", "Instabilidade de hardware" },
                 Solutions = kb?.Solutions ?? KnowledgeBase.ForBugCheck(0).Solutions,
                 Raw = raw.ToString().TrimEnd(),
+                RecordKeys = keys,
             };
         }
 
@@ -522,6 +553,7 @@ public sealed partial class CrashService : IDisposable
             Causes = entry.Causes,
             Solutions = entry.Solutions,
             Raw = raw.ToString().TrimEnd(),
+            RecordKeys = keys,
         };
     }
 
