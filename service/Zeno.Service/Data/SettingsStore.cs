@@ -98,7 +98,7 @@ public sealed class SettingsStore
         s.Overlay.Items ??= new List<string>();
         s.Overlay.Items = s.Overlay.Items.Where(i => OverlayItems.Contains(i)).Distinct().ToList();
         if (!Positions.Contains(s.Overlay.Position)) s.Overlay.Position = "top-left";
-        if (string.IsNullOrWhiteSpace(s.Overlay.Hotkey)) s.Overlay.Hotkey = "Shift+F10";
+        if (!IsValidHotkey(s.Overlay.Hotkey)) s.Overlay.Hotkey = "Shift+F10";
         if (!Themes.Contains(s.Theme)) s.Theme = "system";
         s.Alerts.CpuTempLimit = Math.Clamp(s.Alerts.CpuTempLimit, 40, 115);
         s.Alerts.GpuTempLimit = Math.Clamp(s.Alerts.GpuTempLimit, 40, 115);
@@ -134,8 +134,9 @@ public sealed class SettingsStore
                 if (o.TryGetProperty("hotkey", out var hk))
                 {
                     var v = hk.ValueKind == JsonValueKind.String ? hk.GetString() : null;
-                    if (string.IsNullOrWhiteSpace(v)) throw new ServiceException("invalid_params", "Atalho do overlay inválido.");
-                    s.Overlay.Hotkey = v.Trim();
+                    if (!IsValidHotkey(v))
+                        throw new ServiceException("invalid_params", "Atalho do overlay inválido. Use uma tecla de função (F1–F24) ou uma combinação com Ctrl, Alt, Shift ou Super (ex.: Shift+F10).");
+                    s.Overlay.Hotkey = v!.Trim();
                 }
                 if (o.TryGetProperty("position", out var pos))
                 {
@@ -160,6 +161,9 @@ public sealed class SettingsStore
 
             if (patch.TryGetProperty("aiKey", out var key))
             {
+                // null ou "" removem a chave; qualquer outro tipo é erro (não apaga a chave salva por engano).
+                if (key.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
+                    throw new ServiceException("invalid_params", "Chave da API inválida.");
                 var k = key.ValueKind == JsonValueKind.String ? key.GetString()?.Trim() : null;
                 if (string.IsNullOrEmpty(k)) DeleteKey();
                 else SaveKey(k);
@@ -209,6 +213,27 @@ public sealed class SettingsStore
     private void DeleteKey()
     {
         if (File.Exists(_keyPath)) File.Delete(_keyPath);
+    }
+
+    private static readonly string[] HotkeyModifiers =
+        { "ctrl", "control", "alt", "shift", "super", "meta", "cmd", "command", "cmdorctrl", "commandorcontrol", "option", "altgr" };
+
+    /// <summary>
+    /// Atalho no formato do plugin global-shortcut do Tauri ("Ctrl+Shift+F10"): modificadores conhecidos, sem repetição,
+    /// seguidos de uma única tecla (código alfanumérico, ex.: F10, O, 5, Numpad1). Sem modificador, só F1–F24.
+    /// </summary>
+    public static bool IsValidHotkey(string? hotkey)
+    {
+        if (string.IsNullOrWhiteSpace(hotkey) || hotkey.Length > 64) return false;
+        var parts = hotkey.Trim().Split('+');
+        if (parts.Any(p => p.Length == 0 || p.Trim().Length != p.Length)) return false;
+        var key = parts[^1];
+        var mods = parts[..^1].Select(p => p.ToLowerInvariant()).ToList();
+        if (mods.Any(m => !HotkeyModifiers.Contains(m)) || mods.Distinct().Count() != mods.Count) return false;
+        if (HotkeyModifiers.Contains(key.ToLowerInvariant())) return false;
+        if (key.Length > 20 || !key.All(char.IsAsciiLetterOrDigit)) return false;
+        bool fn = key.Length >= 2 && (key[0] is 'F' or 'f') && int.TryParse(key[1..], out var n) && n is >= 1 and <= 24 && key[1] != '0';
+        return mods.Count > 0 || fn;
     }
 
     private static bool TryBool(JsonElement obj, string name, out bool value)

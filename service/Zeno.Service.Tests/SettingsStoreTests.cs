@@ -68,10 +68,46 @@ public sealed class SettingsStoreTests : IDisposable
     [InlineData("{\"overlay\":{\"items\":[\"fps\",\"xyz\"]}}")]
     [InlineData("{\"overlay\":{\"position\":\"center\"}}")]
     [InlineData("{\"historyEnabled\":\"sim\"}")]
+    [InlineData("{\"overlay\":{\"hotkey\":\"banana\"}}")]
+    [InlineData("{\"overlay\":{\"hotkey\":\"Shift+\"}}")]
+    [InlineData("{\"overlay\":{\"hotkey\":\"W\"}}")]
+    [InlineData("{\"overlay\":{\"hotkey\":\"Ctrl+Ctrl+A\"}}")]
+    [InlineData("{\"overlay\":{\"hotkey\":\"Shift+Ctrl\"}}")]
+    [InlineData("{\"overlay\":{\"hotkey\":\"Foo+F10\"}}")]
+    [InlineData("{\"overlay\":{\"hotkey\":\"Ctrl+A B\"}}")]
     public void InvalidValuesAreRejected(string json)
     {
         var store = new SettingsStore(_dir);
         var ex = Assert.Throws<ServiceException>(() => store.Apply(J(json)));
         Assert.Equal("invalid_params", ex.Code);
+    }
+    [Theory]
+    [InlineData("Shift+F10")]
+    [InlineData("F9")]
+    [InlineData("Ctrl+Alt+O")]
+    [InlineData("Ctrl+5")]
+    [InlineData("Super+Numpad1")]
+    public void ValidHotkeysAreAccepted(string hotkey)
+    {
+        var store = new SettingsStore(_dir);
+        var s = store.Apply(J("{\"overlay\":{\"hotkey\":\"" + hotkey + "\"}}"));
+        Assert.Equal(hotkey, s.Overlay.Hotkey);
+    }
+
+    [Fact]
+    public void NonStringAiKeyIsRejectedAndDoesNotDeleteSavedKey()
+    {
+        var store = new SettingsStore(_dir);
+        store.Apply(J("{\"aiKey\":\"sk-ant-test-123\"}"));
+        var ex = Assert.Throws<ServiceException>(() => store.Apply(J("{\"aiKey\":123}")));
+        Assert.Equal("invalid_params", ex.Code);
+        Assert.Equal("sk-ant-test-123", store.GetAiKey());
+    }
+
+    [Fact]
+    public void InvalidHotkeyInFileFallsBackToDefault()
+    {
+        File.WriteAllText(Path.Combine(_dir, "settings.json"), "{\"overlay\":{\"hotkey\":\"+++\"}}");
+        Assert.Equal("Shift+F10", new SettingsStore(_dir).Get().Overlay.Hotkey);
     }
 }
