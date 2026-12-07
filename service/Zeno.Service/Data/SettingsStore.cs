@@ -233,7 +233,26 @@ public sealed class SettingsStore
         if (HotkeyModifiers.Contains(key.ToLowerInvariant())) return false;
         if (key.Length > 20 || !key.All(char.IsAsciiLetterOrDigit)) return false;
         bool fn = key.Length >= 2 && (key[0] is 'F' or 'f') && int.TryParse(key[1..], out var n) && n is >= 1 and <= 24 && key[1] != '0';
+        if (!fn && !IsKnownKey(key)) return false;
         return mods.Count > 0 || fn;
+    }
+
+    private static readonly HashSet<string> NamedKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Space", "Tab", "Enter", "Escape", "Esc", "Backspace", "Delete", "Insert", "Home", "End", "PageUp", "PageDown",
+        "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Up", "Down", "Left", "Right",
+        "PrintScreen", "ScrollLock", "Pause", "CapsLock", "NumLock",
+        "NumpadAdd", "NumpadSubtract", "NumpadMultiply", "NumpadDivide", "NumpadDecimal", "NumpadEnter",
+    };
+
+    /// <summary>Teclas aceitas pelo parser do global-shortcut: letra/dígito único, KeyX, DigitN, NumpadN ou nomes conhecidos.</summary>
+    private static bool IsKnownKey(string key)
+    {
+        if (key.Length == 1) return char.IsAsciiLetterOrDigit(key[0]);
+        if (key.Length == 4 && key.StartsWith("Key", StringComparison.OrdinalIgnoreCase)) return char.IsAsciiLetter(key[3]);
+        if (key.Length == 6 && key.StartsWith("Digit", StringComparison.OrdinalIgnoreCase)) return char.IsAsciiDigit(key[5]);
+        if (key.Length == 7 && key.StartsWith("Numpad", StringComparison.OrdinalIgnoreCase)) return char.IsAsciiDigit(key[6]);
+        return NamedKeys.Contains(key);
     }
 
     private static bool TryBool(JsonElement obj, string name, out bool value)

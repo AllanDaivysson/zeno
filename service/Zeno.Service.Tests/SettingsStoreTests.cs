@@ -75,6 +75,8 @@ public sealed class SettingsStoreTests : IDisposable
     [InlineData("{\"overlay\":{\"hotkey\":\"Shift+Ctrl\"}}")]
     [InlineData("{\"overlay\":{\"hotkey\":\"Foo+F10\"}}")]
     [InlineData("{\"overlay\":{\"hotkey\":\"Ctrl+A B\"}}")]
+    [InlineData("{\"overlay\":{\"hotkey\":\"Shift+Banana\"}}")]
+    [InlineData("{\"overlay\":{\"hotkey\":\"Ctrl+KeyAB\"}}")]
     public void InvalidValuesAreRejected(string json)
     {
         var store = new SettingsStore(_dir);
@@ -87,6 +89,8 @@ public sealed class SettingsStoreTests : IDisposable
     [InlineData("Ctrl+Alt+O")]
     [InlineData("Ctrl+5")]
     [InlineData("Super+Numpad1")]
+    [InlineData("Ctrl+Shift+PageUp")]
+    [InlineData("Alt+KeyZ")]
     public void ValidHotkeysAreAccepted(string hotkey)
     {
         var store = new SettingsStore(_dir);
