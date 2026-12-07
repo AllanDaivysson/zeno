@@ -84,8 +84,10 @@ function InstallModal({
       setResults(r.results);
       onDone(r.results);
     } catch (e) {
-      setError(errorMessage(e));
-      setRestoreFailed(e instanceof ServiceError && e.code === 'restore_point_failed');
+      const rpFailed = e instanceof ServiceError && e.code === 'restore_point_failed';
+      // A mensagem do serviço sugere desmarcar a opção; aqui há um botão para isso.
+      setError(rpFailed ? errorMessage(e).replace(/\s*Para instalar mesmo assim[^]*$/, '') : errorMessage(e));
+      setRestoreFailed(rpFailed);
     }
     setPhase('done');
   };
