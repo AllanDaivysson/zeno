@@ -1,11 +1,11 @@
 import { Gamepad2, History, Play, RotateCw, Square, Timer } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { Legend, LineChart } from '../components/charts';
 import { OverlaySettings } from '../components/OverlaySettings';
 import { AsyncView, Badge, Btn, Card, Empty, LOOKS, PIcon, Pill, ULine, UHead } from '../components/ui';
 import { errorMessage } from '../lib/client';
 import * as f from '../lib/format';
-import { useApp, useServiceData } from '../state';
+import { useApp, useLive, useServiceData } from '../state';
 import type { GameFrame, GameSession } from '../types';
 
 /** Sem eventos `game` há mais que isso = nenhum jogo apresentando frames. */
@@ -125,7 +125,7 @@ function SessionDetail({ s }: { s: GameSession }) {
   );
 }
 
-function Sessions() {
+const Sessions = memo(function Sessions() {
   const sessions = useServiceData((c) => c.request('games.sessions'), []);
   const [open, setOpen] = useState<string | null>(null);
   return (
@@ -140,7 +140,7 @@ function Sessions() {
         {({ sessions: list }) =>
           list.length === 0 ? (
             <Empty icon={<History />} title="Nenhuma sessão gravada ainda">
-              Com a captura ligada, toda partida com mais de 10 segundos é gravada aqui com FPS médio e lows.
+              Com a captura ligada, toda partida que passar de 10 segundos a pelo menos 15 FPS é gravada aqui com FPS médio e lows.
             </Empty>
           ) : (
             <table className="data">
@@ -167,7 +167,7 @@ function Sessions() {
       </AsyncView>
     </Card>
   );
-}
+});
 
 function SessionRow({ s, open, onToggle }: { s: GameSession; open: boolean; onToggle: () => void }) {
   return (
@@ -198,7 +198,8 @@ function SessionRow({ s, open, onToggle }: { s: GameSession; open: boolean; onTo
 }
 
 export function Games() {
-  const { client, capturing, setCapturing, game, latestGame, lastGameAt, running, toast } = useApp();
+  const { client, capturing, setCapturing, running, toast } = useApp();
+  const { game, latestGame, lastGameAt } = useLive();
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(Date.now());
   useEffect(() => {

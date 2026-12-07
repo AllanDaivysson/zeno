@@ -2,7 +2,7 @@ import { Moon, Sun } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Badge } from './components/ui';
 import { errorMessage } from './lib/client';
-import { applyTheme, useApp, type Tab } from './state';
+import { applyTheme, useApp, useLive, type Tab } from './state';
 import { Crashes } from './views/Crashes';
 import { Dashboard } from './views/Dashboard';
 import { Drivers } from './views/Drivers';
@@ -64,7 +64,8 @@ function ThemeToggle() {
 }
 
 function Foot() {
-  const { status, latest } = useApp();
+  const { status } = useApp();
+  const { latest } = useLive();
   if (status.state !== 'running') return <div className="side-foot">{status.message ?? ' '}</div>;
   return <div className="side-foot">{latest ? `Sensores ao vivo · ${new Date(latest.t).toLocaleTimeString('pt-BR')}` : 'Aguardando sensores…'}</div>;
 }

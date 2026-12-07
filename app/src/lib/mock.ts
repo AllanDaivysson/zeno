@@ -106,7 +106,7 @@ function drivers(): DriverDevice[] {
       installedDate: '2025-09-18T00:00:00Z',
       status: 'update_available',
       updates: [
-        { updateId: 'winget:AMD.AMDSoftwareCloudEdition', title: 'AMD Software: Adrenalin Edition', version: '25.11.1', source: 'winget', sizeMb: 680, recommended: true },
+        { updateId: 'winget:AMD.AMDSoftwareCloudEdition', title: 'AMD Software: Adrenalin Edition (software oficial do fabricante)', version: null, source: 'winget', sizeMb: null, recommended: false },
         { updateId: 'wu-3f2a', title: 'Advanced Micro Devices, Inc. - Display - 32.0.21030.2001', version: '32.0.21030.2001', source: 'windows_update', sizeMb: 512.4, recommended: false }
       ],
       notes: 'O driver AMD mais novo vem pelo AMD Software Adrenalin, que também traz otimizações para jogos.'
@@ -143,6 +143,17 @@ function drivers(): DriverDevice[] {
       status: 'unknown',
       updates: [],
       notes: 'Não foi possível confirmar se há versão mais nova.'
+    },
+    {
+      category: 'other',
+      deviceName: 'Intel - System - 2130.1.16.1',
+      manufacturer: 'Intel',
+      hardwareId: '',
+      installedVersion: '',
+      installedDate: null,
+      status: 'update_available',
+      updates: [{ updateId: 'wu-77aa', title: 'Intel - System - 2130.1.16.1', version: '2130.1.16.1', source: 'windows_update', sizeMb: 0.3, recommended: true }],
+      notes: 'Atualização oferecida pelo Windows Update para um dispositivo que não aparece no inventário (pode estar desconectado ou sem driver).'
     },
     {
       category: 'storage',
@@ -189,6 +200,7 @@ export function createMockHost(): Host {
   const statusListeners = new Set<Listener<SvcStatus>>();
   const overlayStateListeners = new Set<Listener<boolean>>();
   const overlayConfigListeners = new Set<Listener<OverlayConfig>>();
+  const overlayNoticeListeners = new Set<Listener<string>>();
   const emit = (msg: unknown): void => messageListeners.forEach((l) => l(msg));
   const event = (name: string, data: unknown): void => emit({ event: name, data });
   const add = <T>(set: Set<Listener<T>>, cb: Listener<T>): Promise<Unlisten> => {
@@ -211,6 +223,8 @@ export function createMockHost(): Host {
   let autostart = false;
   let capturing = location.pathname.includes('overlay');
   let gameStart = Date.now();
+  let snapshots = 0;
+  let restoreAttempts = 0;
   const st = { cpu: 22, cpuT: 48, gpu: 8, gpuT: 44, ram: 7400, down: 120, up: 30, fps: 150 };
 
   const frame = (): SensorFrame => {
@@ -309,7 +323,10 @@ export function createMockHost(): Host {
   type Handler = (params: never) => Promise<unknown> | unknown;
   const handlers: { [M in keyof Methods]: Handler } = {
     'system.info': () => SYSTEM,
-    'sensors.snapshot': () => frame(),
+    'sensors.snapshot': () => {
+      if (snapshots++ === 0) throw { code: 'sensors_starting', message: 'Os sensores ainda estão inicializando. Tente novamente em alguns segundos.' };
+      return frame();
+    },
     'sensors.history': (p: Methods['sensors.history']['params']) => ({ points: history(p.metric, p.hours) }),
     'crashes.list': () => ({ events: crashes() }),
     'crashes.explainAi': async () => {
@@ -334,7 +351,15 @@ export function createMockHost(): Host {
     },
     'drivers.install': async (p: Methods['drivers.install']['params']) => {
       const stages: [string, string][] = [];
-      if (p.createRestorePoint) stages.push(['restore_point', 'Criando ponto de restauração…']);
+      if (p.createRestorePoint) {
+        event('drivers.progress', { stage: 'restore_point', percent: 2, message: 'Criando ponto de restauração do sistema...' });
+        await new Promise((r) => setTimeout(r, 1200));
+        if (restoreAttempts++ === 0)
+          throw {
+            code: 'restore_point_failed',
+            message: 'A Proteção do Sistema está desativada na unidade C:. Para instalar mesmo assim, desmarque "Criar ponto de restauração".'
+          };
+      }
       for (const id of p.updateIds) stages.push(['install', `Instalando ${id}…`]);
       await progress(stages, 1500 * stages.length);
       return {
@@ -356,8 +381,11 @@ export function createMockHost(): Host {
       return { ok: true };
     },
     'games.sessions': () => ({ sessions: sessions() }),
-    'rtss.status': () => ({ installed: false, running: false }),
-    'rtss.setEnabled': () => ({ ok: true }),
+    'rtss.status': () => ({ installed: true, running: false, path: 'C:\Program Files (x86)\RivaTuner Statistics Server' }),
+    'rtss.setEnabled': (p: Methods['rtss.setEnabled']['params']) => {
+      if (p.enabled) throw { code: 'rtss_not_running', message: 'O RivaTuner Statistics Server está instalado, mas não está em execução. Abra o RTSS e tente novamente.' };
+      return { ok: true };
+    },
     'settings.get': () => settings,
     'settings.set': (p: Methods['settings.set']['params']) => {
       const { aiKey, ...rest } = p;
@@ -374,7 +402,7 @@ export function createMockHost(): Host {
       const handler = handlers[req.method] as ((p: unknown) => unknown) | undefined;
       setTimeout(async () => {
         if (!handler) {
-          emit({ id: req.id, error: { code: 'unknown_method', message: `Método desconhecido: ${req.method}` } });
+          emit({ id: req.id, error: { code: 'method_not_found', message: `Método desconhecido: ${req.method}.` } });
           return;
         }
         try {
@@ -385,7 +413,7 @@ export function createMockHost(): Host {
         }
       }, rand(80, 400));
     },
-    svcStatus: async () => ({ state: 'running', attempt: 0, message: null }),
+    svcStatus: async () => ({ state: 'running', attempt: 0, message: null, seq: 1 }),
     onMessage: (cb) => add(messageListeners, cb),
     onStatus: (cb) => add(statusListeners, cb),
     async overlayConfigure(config) {
@@ -397,10 +425,14 @@ export function createMockHost(): Host {
       overlayActive = active;
       if (active) capturing = true;
       overlayStateListeners.forEach((l) => l(active));
+      if (active && overlayConfig.useRtss && overlayConfig.rtssRunning) {
+        overlayNoticeListeners.forEach((l) => l('O RTSS não respondeu; o Zeno está usando a própria janela de overlay.'));
+      }
     },
     overlayIsActive: async () => overlayActive,
     onOverlayState: (cb) => add(overlayStateListeners, cb),
     onOverlayConfig: (cb) => add(overlayConfigListeners, cb),
+    onOverlayNotice: (cb) => add(overlayNoticeListeners, cb),
     async setAutostart(enabled) {
       autostart = enabled;
       return autostart;

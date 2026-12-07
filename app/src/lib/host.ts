@@ -18,6 +18,8 @@ export interface Host {
   overlayIsActive(): Promise<boolean>;
   onOverlayState(cb: (active: boolean) => void): Promise<Unlisten>;
   onOverlayConfig(cb: (config: OverlayConfig) => void): Promise<Unlisten>;
+  /** Avisos do shell sobre o overlay (ex.: RTSS falhou e voltou para a janela própria). */
+  onOverlayNotice(cb: (message: string) => void): Promise<Unlisten>;
   setAutostart(enabled: boolean): Promise<boolean>;
   getAutostart(): Promise<boolean>;
   appVersion(): Promise<string>;
@@ -49,6 +51,7 @@ export const tauriHost: Host = {
   overlayIsActive: () => call('overlay_is_active'),
   onOverlayState: (cb) => listen<{ active: boolean }>('overlay://state', (e) => cb(e.payload.active)),
   onOverlayConfig: (cb) => listen<OverlayConfig>('overlay://config', (e) => cb(e.payload)),
+  onOverlayNotice: (cb) => listen<{ message: string }>('overlay://notice', (e) => cb(e.payload.message)),
   setAutostart: (enabled) => call('set_autostart', { enabled }),
   getAutostart: () => call('get_autostart'),
   appVersion: async () => {

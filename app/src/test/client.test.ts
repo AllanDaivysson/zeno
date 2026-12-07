@@ -30,6 +30,7 @@ function fakeHost(initial: SvcStatus = { state: 'running', attempt: 0, message: 
     overlayIsActive: async () => false,
     onOverlayState: async () => () => undefined,
     onOverlayConfig: async () => () => undefined,
+    onOverlayNotice: async () => () => undefined,
     setAutostart: async (v) => v,
     getAutostart: async () => false,
     appVersion: async () => '0.0.0'
@@ -162,6 +163,27 @@ describe('ServiceClient', () => {
     h.emit({ event: 'log', data: { level: 'info', message: 'oi' } });
     expect(got).toEqual(['oi']);
     spy.mockRestore();
+  });
+
+  it('descarta estado antigo que chega depois de um mais novo', async () => {
+    h.status({ state: 'restarting', attempt: 1, message: 'caiu', seq: 5 });
+    h.status({ state: 'running', attempt: 1, message: null, seq: 6 });
+    // ex.: resposta atrasada de svc_status
+    h.status({ state: 'restarting', attempt: 1, message: 'caiu', seq: 5 });
+    expect(client.status.state).toBe('running');
+    const p = client.request('app.ping');
+    await flush();
+    h.emit({ id: 1, result: { version: 'v' } });
+    await expect(p).resolves.toEqual({ version: 'v' });
+  });
+
+  it('erro com id null (parse_error) não afeta pendentes', async () => {
+    const p = client.request('app.ping');
+    await flush();
+    h.emit({ id: null, error: { code: 'parse_error', message: 'Mensagem JSON inválida.' } });
+    expect(client.pendingCount).toBe(1);
+    h.emit({ id: 1, result: { version: 'v' } });
+    await expect(p).resolves.toEqual({ version: 'v' });
   });
 
   it('lê o estado inicial do shell ao conectar', async () => {

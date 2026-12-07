@@ -1,6 +1,6 @@
 // Estado global do app: conexão com o serviço, settings, streams ao vivo e navegação.
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ServiceClient, errorMessage } from './lib/client';
+import { ServiceClient, ServiceError, errorMessage } from './lib/client';
 import type { Host } from './lib/host';
 import type { CrashEvent, DriverDevice, DriversProgress, DriverInstallResult, GameFrame, RtssStatus, SensorFrame, Settings, SvcStatus } from './types';
 
@@ -28,15 +28,11 @@ interface AppState {
   settingsError: string | null;
   reloadSettings: () => void;
   saveSettings: (patch: Partial<Settings> & { aiKey?: string }) => Promise<Settings>;
-  sensors: SensorFrame[];
-  latest: SensorFrame | null;
-  game: GameFrame[];
-  latestGame: GameFrame | null;
-  /** Date.now() do último evento `game` recebido */
-  lastGameAt: number;
   capturing: boolean;
   setCapturing: (v: boolean) => void;
   overlayActive: boolean;
+  /** Erro ao registrar o atalho global do overlay (atalho inválido ou em uso). */
+  hotkeyError: string | null;
   rtss: RtssStatus | null;
   refreshRtss: () => void;
   tab: Tab;
@@ -56,13 +52,36 @@ interface AppState {
   toast: (text: string, error?: boolean) => void;
 }
 
+/**
+ * Dados ao vivo (1 Hz) ficam num contexto separado: só quem os usa (Painel, Jogos, rodapé)
+ * re-renderiza a cada segundo; Crashes, Drivers e Ajustes não.
+ */
+export interface LiveState {
+  sensors: SensorFrame[];
+  latest: SensorFrame | null;
+  game: GameFrame[];
+  latestGame: GameFrame | null;
+  /** Date.now() do último evento `game` recebido */
+  lastGameAt: number;
+}
+
 const Ctx = createContext<AppState | null>(null);
+const LiveCtx = createContext<LiveState | null>(null);
 
 export function useApp(): AppState {
   const v = useContext(Ctx);
   if (!v) throw new Error('useApp fora do AppProvider');
   return v;
 }
+
+export function useLive(): LiveState {
+  const v = useContext(LiveCtx);
+  if (!v) throw new Error('useLive fora do AppProvider');
+  return v;
+}
+
+/** Depois de parar a captura, eventos `game` atrasados (já em trânsito) são ignorados. */
+const STOP_GRACE_MS = 2500;
 
 const THEME_KEY = 'zeno.theme';
 
@@ -82,8 +101,10 @@ export function AppProvider({ host, client, children }: { host: Host; client: Se
   const [sensors, setSensors] = useState<SensorFrame[]>([]);
   const [game, setGame] = useState<GameFrame[]>([]);
   const [lastGameAt, setLastGameAt] = useState(0);
-  const [capturing, setCapturing] = useState(false);
+  const [capturing, setCapturingState] = useState(false);
+  const stoppedAt = useRef(0);
   const [overlayActive, setOverlayActive] = useState(false);
+  const [hotkeyError, setHotkeyError] = useState<string | null>(null);
   const [rtss, setRtss] = useState<RtssStatus | null>(null);
   const [rtssNonce, setRtssNonce] = useState(0);
   const [tab, setTab] = useState<Tab>('painel');
@@ -104,12 +125,17 @@ export function AppProvider({ host, client, children }: { host: Host; client: Se
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), error ? 6000 : 3200);
   }, []);
 
+  const setCapturing = useCallback((v: boolean) => {
+    if (!v) stoppedAt.current = Date.now();
+    setCapturingState(v);
+  }, []);
+
   useEffect(() => client.onStatus(setStatus), [client]);
 
   // Ao (re)conectar, o serviço novo não está capturando nada.
   useEffect(() => {
     if (!running) {
-      setCapturing(false);
+      setCapturingState(false);
       setGame([]);
     }
   }, [running]);
@@ -117,7 +143,8 @@ export function AppProvider({ host, client, children }: { host: Host; client: Se
   useEffect(() => {
     const offSensors = client.subscribe('sensors', (f) => setSensors((prev) => [...prev.slice(-(LIVE_WINDOW - 1)), f]));
     const offGame = client.subscribe('game', (g) => {
-      setCapturing(true);
+      if (Date.now() - stoppedAt.current < STOP_GRACE_MS) return;
+      setCapturingState(true);
       setLastGameAt(Date.now());
       setGame((prev) => {
         // Outro processo: recomeça o gráfico.
@@ -129,42 +156,59 @@ export function AppProvider({ host, client, children }: { host: Host; client: Se
       setNewCrashes((prev) => [c, ...prev.filter((x) => x.id !== c.id)]);
       setUnseenCrashes((n) => n + 1);
     });
+    // `log` do serviço: hoje só o aviso de que o PresentMon morreu (a captura parou no serviço).
+    const offLog = client.subscribe('log', (l) => {
+      if (l.level !== 'warn' && l.level !== 'error') return;
+      toast(l.message, true);
+      if (/presentmon|captura/i.test(l.message)) setCapturing(false);
+    });
     return () => {
       offSensors();
       offGame();
       offCrash();
+      offLog();
     };
-  }, [client]);
+  }, [client, toast, setCapturing]);
 
-  // Primeira leitura imediata (sem esperar o próximo evento de 1 Hz).
+  // Primeira leitura imediata (sem esperar o próximo evento de 1 Hz). Nos primeiros segundos o
+  // serviço responde `sensors_starting`: tenta de novo até chegar uma leitura.
   useEffect(() => {
     if (!running) return;
     let cancelled = false;
-    client.request('sensors.snapshot').then(
-      (f) => !cancelled && setSensors((prev) => (prev.length ? prev : [f])),
-      () => undefined
-    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const load = (): void => {
+      client.request('sensors.snapshot').then(
+        (f) => !cancelled && setSensors((prev) => (prev.length ? prev : [f])),
+        (e: unknown) => {
+          if (!cancelled && e instanceof ServiceError && e.code === 'sensors_starting') timer = setTimeout(load, 1500);
+        }
+      );
+    };
+    load();
     return () => {
       cancelled = true;
+      if (timer) clearTimeout(timer);
     };
   }, [client, running]);
 
   // Overlay ativado pelo atalho/bandeja: o Rust já pediu games.start ao serviço.
   useEffect(() => {
-    let off: (() => void) | undefined;
+    const offs: (() => void)[] = [];
     let disposed = false;
+    const keep = (u: () => void): void => (disposed ? u() : void offs.push(u));
     host
       .onOverlayState((active) => {
         setOverlayActive(active);
-        if (active) setCapturing(true);
+        if (active) setCapturingState(true);
       })
-      .then((u) => (disposed ? u() : (off = u)));
-    host.overlayIsActive().then(setOverlayActive, () => undefined);
+      .then(keep, () => undefined);
+    host.onOverlayNotice((m) => toast(m, true)).then(keep, () => undefined);
+    host.overlayIsActive().then((a) => !disposed && setOverlayActive(a), () => undefined);
     return () => {
       disposed = true;
-      off?.();
+      offs.forEach((u) => u());
     };
-  }, [host]);
+  }, [host, toast]);
 
   // Settings
   useEffect(() => {
@@ -215,9 +259,14 @@ export function AppProvider({ host, client, children }: { host: Host; client: Se
   const rtssRunning = rtss?.running ?? false;
   useEffect(() => {
     if (!overlaySettings) return;
-    host
-      .overlayConfigure({ ...overlaySettings, rtssRunning })
-      .catch((e: unknown) => toast(errorMessage(e), true));
+    host.overlayConfigure({ ...overlaySettings, rtssRunning }).then(
+      () => setHotkeyError(null),
+      (e: unknown) => {
+        const msg = errorMessage(e);
+        setHotkeyError(msg);
+        toast(msg, true);
+      }
+    );
   }, [host, overlaySettings, rtssRunning, toast]);
 
   const scanDrivers = useCallback(async (): Promise<DriversScan | null> => {
@@ -261,14 +310,10 @@ export function AppProvider({ host, client, children }: { host: Host; client: Se
       settingsError,
       reloadSettings: () => setSettingsNonce((n) => n + 1),
       saveSettings,
-      sensors,
-      latest: sensors[sensors.length - 1] ?? null,
-      game,
-      latestGame: game[game.length - 1] ?? null,
-      lastGameAt,
       capturing,
       setCapturing,
       overlayActive,
+      hotkeyError,
       rtss,
       refreshRtss: () => setRtssNonce((n) => n + 1),
       tab,
@@ -285,10 +330,19 @@ export function AppProvider({ host, client, children }: { host: Host; client: Se
       toasts,
       toast
     }),
-    [host, client, status, running, settings, settingsError, saveSettings, sensors, game, lastGameAt, capturing, overlayActive, rtss, tab, newCrashes, unseenCrashes, driversScan, driversScanning, driversProgress, driversError, scanDrivers, toasts, toast]
+    [host, client, status, running, settings, settingsError, saveSettings, capturing, setCapturing, overlayActive, hotkeyError, rtss, tab, newCrashes, unseenCrashes, driversScan, driversScanning, driversProgress, driversError, scanDrivers, toasts, toast]
   );
 
-  return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
+  const live = useMemo<LiveState>(
+    () => ({ sensors, latest: sensors[sensors.length - 1] ?? null, game, latestGame: game[game.length - 1] ?? null, lastGameAt }),
+    [sensors, game, lastGameAt]
+  );
+
+  return (
+    <Ctx.Provider value={value}>
+      <LiveCtx.Provider value={live}>{children}</LiveCtx.Provider>
+    </Ctx.Provider>
+  );
 }
 
 export interface AsyncState<T> {

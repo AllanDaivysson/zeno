@@ -176,6 +176,8 @@ export class ServiceClient {
 
   private handleStatus(s: SvcStatus): void {
     const prev = this._status;
+    // A resposta de `svc_status` pode chegar depois de um evento `svc://status` mais novo.
+    if (s.seq != null && prev.seq != null && s.seq < prev.seq) return;
     this._status = s;
     if (s.state !== 'running' || (prev.state === 'running' && s.attempt !== prev.attempt)) {
       this.rejectAll(new ServiceError('service_restarted', 'O serviço foi reiniciado e a operação foi interrompida. Tente novamente.'));

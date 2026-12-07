@@ -53,7 +53,7 @@ function HotkeyField({ value, onChange }: { value: string; onChange: (v: string)
 }
 
 export function OverlaySettings({ compact }: { compact?: boolean }) {
-  const { settings, settingsError, reloadSettings, saveSettings, toast, running, rtss, refreshRtss, overlayActive, host } = useApp();
+  const { settings, settingsError, reloadSettings, saveSettings, toast, running, rtss, refreshRtss, overlayActive, host, hotkeyError } = useApp();
   const [busy, setBusy] = useState(false);
 
   if (!settings) {
@@ -111,6 +111,11 @@ export function OverlaySettings({ compact }: { compact?: boolean }) {
         </div>
         <HotkeyField value={ov.hotkey} onChange={(hotkey) => void save({ hotkey })} />
       </div>
+      {hotkeyError ? (
+        <div className="help" role="alert" style={{ color: 'var(--error-ink)', marginTop: -4, marginBottom: 8 }}>
+          {hotkeyError} Escolha outra combinação.
+        </div>
+      ) : null}
       <div className="setting">
         <div className="setting-text">
           <div className="setting-title">Posição</div>

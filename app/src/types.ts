@@ -225,6 +225,8 @@ export interface SvcStatus {
   state: 'restarting' | 'running' | 'failed';
   attempt: number;
   message: string | null;
+  /** Cresce a cada mudança de estado; estados com seq menor que o último visto são antigos. */
+  seq?: number;
 }
 
 /** Configuração do overlay mantida pelo shell Rust. */

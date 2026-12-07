@@ -4,7 +4,7 @@ import { CoreBars, Legend, LineChart, Sparkline, type Series } from '../componen
 import { AsyncView, Card, ErrorBox, LOOKS, Loading, MeterRow, PIcon, Segmented, ULine, UHead, Waiting } from '../components/ui';
 import { errorMessage } from '../lib/client';
 import * as f from '../lib/format';
-import { useApp, useServiceData, type AsyncState } from '../state';
+import { useApp, useLive, useServiceData, type AsyncState } from '../state';
 import type { HistoryHours, HistoryMetric, SensorFrame, SystemInfo } from '../types';
 
 const DEFAULT_CPU_LIMIT = 90;
@@ -388,7 +388,8 @@ function InfoStrip({ info }: { info: AsyncState<SystemInfo> }) {
 }
 
 export function Dashboard() {
-  const { sensors, latest, settings, running } = useApp();
+  const { settings, running } = useApp();
+  const { sensors, latest } = useLive();
   const info = useServiceData((c) => c.request('system.info'), []);
   const cpuLimit = settings?.alerts.cpuTempLimit ?? DEFAULT_CPU_LIMIT;
   const gpuLimit = settings?.alerts.gpuTempLimit ?? DEFAULT_GPU_LIMIT;
