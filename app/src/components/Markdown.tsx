@@ -1,4 +1,4 @@
-import { Fragment } from 'react';
+import { Fragment, useMemo } from 'react';
 import { parseMarkdown, type Inline } from '../lib/markdown';
 
 function Inlines({ items }: { items: Inline[] }) {
@@ -16,7 +16,7 @@ function Inlines({ items }: { items: Inline[] }) {
 
 /** Renderiza markdown simples como elementos React (sem HTML bruto). */
 export function Markdown({ source }: { source: string }) {
-  const blocks = parseMarkdown(source);
+  const blocks = useMemo(() => parseMarkdown(source), [source]);
   return (
     <div className="md">
       {blocks.map((b, k) => {

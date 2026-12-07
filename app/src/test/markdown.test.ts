@@ -24,6 +24,22 @@ describe('markdown', () => {
     expect(code?.type === 'code' && code.text).toBe('<script>x</script>');
   });
 
+  it('não trata sublinhados dentro de palavras como itálico', () => {
+    expect(parseInline('Tela azul IRQL_NOT_LESS_OR_EQUAL em amdkmdag_x.sys')).toEqual([{ t: 'text', v: 'Tela azul IRQL_NOT_LESS_OR_EQUAL em amdkmdag_x.sys' }]);
+    expect(parseInline('código `DRIVER_POWER_STATE_FAILURE` e __forte__')).toEqual([
+      { t: 'text', v: 'código ' },
+      { t: 'code', v: 'DRIVER_POWER_STATE_FAILURE' },
+      { t: 'text', v: ' e ' },
+      { t: 'b', v: 'forte' }
+    ]);
+  });
+
+  it('nunca gera HTML: tags viram texto', () => {
+    const [b] = parseMarkdown('<img src=x onerror=alert(1)> **<b>oi</b>**');
+    expect(b?.type).toBe('p');
+    expect(b?.type === 'p' && b.inlines.map((i) => i.v).join('')).toBe('<img src=x onerror=alert(1)> <b>oi</b>');
+  });
+
   it('lista numerada respeita o início', () => {
     const [b] = parseMarkdown('3. três\n4. quatro');
     expect(b?.type === 'ol' && b.start).toBe(3);

@@ -14,7 +14,9 @@ export type Block =
 
 export function parseInline(text: string): Inline[] {
   const out: Inline[] = [];
-  const re = /(`[^`]+`)|(\*\*[^*]+\*\*)|(__[^_]+__)|(\*[^*\s][^*]*\*)|(_[^_\s][^_]*_)/g;
+  // `_`/`__` só marcam ênfase fora de palavras: nomes como IRQL_NOT_LESS_OR_EQUAL ou
+  // amdkmdag_sys ficam intactos.
+  const re = /(`[^`]+`)|(\*\*[^*]+\*\*)|((?<![\p{L}\p{N}_])__[^_]+__(?![\p{L}\p{N}_]))|(\*[^*\s][^*]*\*)|((?<![\p{L}\p{N}_])_[^_\s][^_]*_(?![\p{L}\p{N}_]))/gu;
   let last = 0;
   for (let m = re.exec(text); m; m = re.exec(text)) {
     if (m.index > last) out.push({ t: 'text', v: text.slice(last, m.index) });
