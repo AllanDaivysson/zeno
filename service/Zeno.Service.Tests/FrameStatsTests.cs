@@ -56,4 +56,45 @@ public class FrameStatsTests
         Assert.Equal(0, FrameStats.Fps01Low(empty));
         Assert.Equal(0, FrameStats.AverageFrameTime(empty));
     }
+    [Fact]
+    public void HistogramMatchesExactStatsAndCountsEveryFrameOfLongSessions()
+    {
+        var rnd = new Random(42);
+        var exact = new List<double>();
+        var h = new FrameTimeHistogram();
+        // Sessão longa: 3 milhões de quadros (~2,8 h a 300 FPS); a primeira metade a 300 FPS, a segunda a 100 FPS.
+        for (int i = 0; i < 3_000_000; i++)
+        {
+            double ft = (i < 1_500_000 ? 3.333 : 10.0) + rnd.NextDouble() * 2 + (i % 997 == 0 ? 300 : 0);
+            exact.Add(ft);
+            h.Add(ft);
+        }
+        Assert.Equal(3_000_000, h.Count);
+        Assert.Equal(FrameStats.AverageFps(exact), h.AverageFps, 6);
+        Assert.Equal(FrameStats.Fps1Low(exact), h.Fps1Low, 1);
+        Assert.Equal(FrameStats.Fps01Low(exact), h.Fps01Low, 2);
+    }
+
+    [Fact]
+    public void HistogramIgnoresInvalidFrameTimes()
+    {
+        var h = new FrameTimeHistogram();
+        h.AddRange(new[] { 0, -1, double.NaN, double.PositiveInfinity, 10.0 });
+        Assert.Equal(1, h.Count);
+        Assert.Equal(100, h.AverageFps, 6);
+        Assert.Equal(0, new FrameTimeHistogram().Fps1Low);
+    }
+
+    [Fact]
+    public void TimelineIsDownsampledForStorage()
+    {
+        var pts = Enumerable.Range(0, 36_000).Select(i => new TimelinePoint(i, i % 2 == 0 ? 60 : 120, i % 3 == 0 ? null : 50, null)).ToList();
+        var d = TimelineMath.Downsample(pts, 600);
+        Assert.True(d.Count <= 600);
+        Assert.Equal(0, d[0].T);
+        Assert.Equal(90, d[0].Fps, 6);
+        Assert.Equal(50, d[0].CpuLoad);
+        Assert.Null(d[0].GpuLoad);
+        Assert.Same(pts[0], TimelineMath.Downsample(pts.Take(10).ToList(), 600)[0]);
+    }
 }

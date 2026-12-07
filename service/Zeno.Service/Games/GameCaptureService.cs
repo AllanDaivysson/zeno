@@ -49,11 +49,13 @@ public sealed class GameCaptureService : IDisposable
     private readonly string? _presentMonPath;
     private readonly object _lock = new();
 
+    /// <summary>Pontos da linha do tempo gravados por sessão (o app recebe até 50 sessões de uma vez).</summary>
+    public const int MaxTimelinePoints = 600;
+
     private Process? _proc;
     private Thread? _reader;
     private Timer? _timer;
     private bool _running;
-    private PresentMonCsv _csv = new();
 
     private readonly Dictionary<int, ProcFrames> _frames = new();
     private SessionRecorder? _session;
@@ -165,11 +167,13 @@ public sealed class GameCaptureService : IDisposable
             }
 
             _proc = proc;
-            _csv = new PresentMonCsv();
             _frames.Clear();
             _notGames.Clear();
             _running = true;
-            _reader = new Thread(() => ReadLoop(proc)) { IsBackground = true, Name = "Zeno.PresentMon" };
+            // Cada processo tem seu próprio parser: uma thread de leitura de um PresentMon anterior (parar/iniciar
+            // rápido) não pode consumir o cabeçalho nem injetar quadros na captura nova.
+            var csv = new PresentMonCsv();
+            _reader = new Thread(() => ReadLoop(proc, csv)) { IsBackground = true, Name = "Zeno.PresentMon" };
             _reader.Start();
             var errThread = new Thread(() => ErrLoop(proc)) { IsBackground = true, Name = "Zeno.PresentMon.err" };
             errThread.Start();
@@ -227,7 +231,7 @@ public sealed class GameCaptureService : IDisposable
         }
     }
 
-    private void ReadLoop(Process proc)
+    private void ReadLoop(Process proc, PresentMonCsv csv)
     {
         try
         {
@@ -235,13 +239,13 @@ public sealed class GameCaptureService : IDisposable
             string? line;
             while ((line = reader.ReadLine()) != null)
             {
-                if (!_csv.HasHeader)
+                if (!csv.HasHeader)
                 {
-                    if (!_csv.TryParseHeader(line)) Log.Warn("PresentMon: cabeçalho inesperado: " + line);
+                    if (!csv.TryParseHeader(line)) Log.Warn("PresentMon: cabeçalho inesperado: " + line);
                     continue;
                 }
-                var row = _csv.ParseRow(line);
-                if (row is { } r) AddRow(r);
+                var row = csv.ParseRow(line);
+                if (row is { } r) AddRow(proc, r);
             }
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
@@ -259,12 +263,17 @@ public sealed class GameCaptureService : IDisposable
             _sink.Emit("log", new { level = "warn", message = "A captura de FPS (PresentMon) parou inesperadamente. Inicie a captura novamente." });
             lock (_lock)
             {
-                _running = false;
-                _timer?.Dispose();
-                _timer = null;
-                _proc = null;
-                FinishSession(force: true);
+                if (ReferenceEquals(_proc, proc))
+                {
+                    _running = false;
+                    _timer?.Dispose();
+                    _timer = null;
+                    _proc = null;
+                    FinishSession(force: true);
+                }
             }
+            // Ninguém mais referencia este processo (Stop não o verá): libera o handle.
+            proc.Dispose();
         }
     }
 
@@ -295,10 +304,11 @@ public sealed class GameCaptureService : IDisposable
         public readonly List<double> NewFrames = new();
     }
 
-    private void AddRow(PresentRow r)
+    private void AddRow(Process source, PresentRow r)
     {
         lock (_lock)
         {
+            if (!ReferenceEquals(_proc, source)) return;
             if (!_frames.TryGetValue(r.ProcessId, out var pf))
             {
                 pf = new ProcFrames { Name = ResolveName(r.Application, r.ProcessId) };
@@ -396,8 +406,8 @@ public sealed class GameCaptureService : IDisposable
         public required DateTime StartedAt;
         public DateTime LastActive;
         public bool Confirmed;
-        public readonly List<double> FrameTimes = new();
-        public readonly List<TimelinePoint> Timeline = new();
+        public readonly FrameTimeHistogram FrameTimes = new();
+        public List<TimelinePoint> Timeline = new();
         public double? MaxCpu;
         public double? MaxGpu;
     }
@@ -418,16 +428,17 @@ public sealed class GameCaptureService : IDisposable
         if (active)
         {
             s.LastActive = now;
-            if (s.FrameTimes.Count < 2_000_000) s.FrameTimes.AddRange(pf!.NewFrames);
+            s.FrameTimes.AddRange(pf!.NewFrames);
             double fps = FrameStats.AverageFps(pf!.Frames.Where(f => f.T > pf.LastT - 1000).Select(f => f.Ft).ToList());
-            if (s.Timeline.Count < 36_000)
-                s.Timeline.Add(new TimelinePoint(Math.Round((now - s.StartedAt).TotalSeconds), Math.Round(fps, 1), sensors?.Cpu.LoadPct, sensors?.Gpu?.LoadPct));
+            // Sessões muito longas (> 10 h): compacta em vez de parar de registrar o fim da sessão.
+            if (s.Timeline.Count >= 36_000) s.Timeline = TimelineMath.Downsample(s.Timeline, 18_000);
+            s.Timeline.Add(new TimelinePoint(Math.Round((now - s.StartedAt).TotalSeconds), Math.Round(fps, 1), sensors?.Cpu.LoadPct, sensors?.Gpu?.LoadPct));
             if (sensors?.Cpu.TempC is { } ct) s.MaxCpu = Math.Max(s.MaxCpu ?? ct, ct);
             if (sensors?.Gpu?.TempC is { } gt) s.MaxGpu = Math.Max(s.MaxGpu ?? gt, gt);
             if (!s.Confirmed && now - s.StartedAt > TimeSpan.FromSeconds(10))
             {
                 // Janelas que só redesenham de vez em quando (terminais, chats) apresentam poucos quadros: não são jogos.
-                if (FrameStats.AverageFps(s.FrameTimes) < MinSessionFps)
+                if (s.FrameTimes.AverageFps < MinSessionFps)
                 {
                     _notGames.Add(s.Pid);
                     _session = null;
@@ -463,12 +474,12 @@ public sealed class GameCaptureService : IDisposable
             Iso.Utc(s.StartedAt),
             Iso.Utc(ended),
             Math.Round(duration),
-            Math.Round(FrameStats.AverageFps(s.FrameTimes), 1),
-            Math.Round(FrameStats.Fps1Low(s.FrameTimes), 1),
-            Math.Round(FrameStats.Fps01Low(s.FrameTimes), 1),
+            Math.Round(s.FrameTimes.AverageFps, 1),
+            Math.Round(s.FrameTimes.Fps1Low, 1),
+            Math.Round(s.FrameTimes.Fps01Low, 1),
             s.MaxCpu,
             s.MaxGpu,
-            s.Timeline.ToList());
+            TimelineMath.Downsample(s.Timeline, MaxTimelinePoints));
         try
         {
             _db.SaveSession(session);
@@ -480,7 +491,9 @@ public sealed class GameCaptureService : IDisposable
         }
     }
 
-    public List<GameSession> Sessions() => _db.Sessions(50);
+    /// <summary>Sessões gravadas (sessões antigas, gravadas antes da redução da linha do tempo, também são reduzidas).</summary>
+    public List<GameSession> Sessions() =>
+        _db.Sessions(50).Select(s => s.Timeline.Count > MaxTimelinePoints ? s with { Timeline = TimelineMath.Downsample(s.Timeline, MaxTimelinePoints) } : s).ToList();
 
     public void Dispose()
     {

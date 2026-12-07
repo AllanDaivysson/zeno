@@ -73,4 +73,16 @@ public class PresentMonCsvTests
         Assert.False(p.TryParseHeader("warning: PresentMon requires elevated privilege"));
         Assert.False(p.HasHeader);
     }
+    [Fact]
+    public void ProcessNameWithCommaDoesNotShiftColumns()
+    {
+        var p = new PresentMonCsv();
+        p.TryParseHeader(HeaderV2);
+        var row = p.ParseRow(RowV2.Replace("RocketLeague.exe", "Jogo, O Retorno.exe"));
+        Assert.NotNull(row);
+        Assert.Equal("Jogo, O Retorno.exe", row!.Value.Application);
+        Assert.Equal(24012, row.Value.ProcessId);
+        Assert.Equal(7.8511, row.Value.MsBetweenPresents, 6);
+        Assert.Equal(7.4813, row.Value.TimeMs, 6);
+    }
 }

@@ -39,6 +39,17 @@ public sealed class PresentMonCsv
         if (!HasHeader || string.IsNullOrWhiteSpace(line)) return null;
         var cols = line.Split(',');
         if (cols.Length < _columns) return null;
+        if (cols.Length > _columns)
+        {
+            // O PresentMon não usa aspas: um nome de processo com vírgula ("Jogo, O.exe") desloca as colunas.
+            // Application é o único campo de texto livre: junta o excedente nele.
+            int extra = cols.Length - _columns;
+            var merged = new List<string>(_columns);
+            merged.AddRange(cols[.._app]);
+            merged.Add(string.Join(",", cols[_app..(_app + extra + 1)]));
+            merged.AddRange(cols[(_app + extra + 1)..]);
+            cols = merged.ToArray();
+        }
         if (!int.TryParse(cols[_pid], NumberStyles.Integer, CultureInfo.InvariantCulture, out var pid)) return null;
         if (!TryNum(cols[_between], out var between) || between <= 0) return null;
         double? display = _display >= 0 && TryNum(cols[_display], out var d) ? d : null;
