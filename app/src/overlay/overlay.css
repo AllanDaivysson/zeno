@@ -1,0 +1,20 @@
+/* Overlay in-game: texto compacto estilo Afterburner sobre fundo escuro semitransparente. */
+html, body, #overlay-root { margin: 0; height: 100%; background: transparent; overflow: hidden; }
+body { font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace; font-size: 13px; color: #f2f2f2; user-select: none; cursor: default; }
+.ov-root { height: 100%; display: flex; padding: 2px; }
+.ov-root[data-v='bottom'] { align-items: flex-end; }
+.ov-root[data-h='right'] { justify-content: flex-end; }
+.ov-panel { background: rgba(10, 10, 16, 0.62); border-radius: 8px; padding: 6px 10px; line-height: 1.45; text-shadow: 0 1px 1px rgba(0, 0, 0, 0.85); font-variant-numeric: tabular-nums; min-width: 150px; height: max-content; }
+.ov-row { display: flex; gap: 8px; white-space: nowrap; align-items: baseline; }
+.ov-k { width: 38px; font-weight: 700; flex: none; }
+.ov-v { font-weight: 600; }
+.ov-u { opacity: 0.7; font-size: 11px; margin-left: 1px; }
+.ov-fps .ov-v { font-size: 20px; }
+.ov-dim { opacity: 0.6; font-size: 11px; }
+.k-fps { color: #7dff8a; }
+.k-ft { color: #7ce3ff; }
+.k-cpu { color: #b3a8ff; }
+.k-gpu { color: #ffa27c; }
+.k-ram { color: #6fe3b5; }
+.k-vram { color: #ffd36e; }
+.hot { color: #ff6b6b; }

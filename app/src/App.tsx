@@ -1,0 +1,125 @@
+import { Moon, Sun } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Badge } from './components/ui';
+import { errorMessage } from './lib/client';
+import { applyTheme, useApp, type Tab } from './state';
+import { Crashes } from './views/Crashes';
+import { Dashboard } from './views/Dashboard';
+import { Drivers } from './views/Drivers';
+import { Games } from './views/Games';
+import { SettingsView } from './views/Settings';
+
+const TABS: { id: Tab; label: string }[] = [
+  { id: 'painel', label: 'Painel' },
+  { id: 'jogos', label: 'Jogos' },
+  { id: 'crashes', label: 'Crashes' },
+  { id: 'drivers', label: 'Drivers' },
+  { id: 'ajustes', label: 'Ajustes' }
+];
+
+export function ZenoLogo({ size = 24 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.4} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M6.5 6.5h11L6.5 17.5h11" />
+      <path d="M3 12h3.2l1.3-2.2 1.6 4.4 1.2-2.2H12" strokeWidth={1.7} opacity={0.75} />
+    </svg>
+  );
+}
+
+function ServiceBadge() {
+  const { status } = useApp();
+  if (status.state === 'running') return <Badge level="good">Serviço ativo</Badge>;
+  if (status.state === 'failed')
+    return (
+      <span title={status.message ?? undefined}>
+        <Badge level="critical">Serviço com falha</Badge>
+      </span>
+    );
+  return (
+    <span title={status.message ?? undefined}>
+      <Badge level="warning">{status.attempt === 0 ? 'Iniciando serviço…' : 'Reiniciando serviço…'}</Badge>
+    </span>
+  );
+}
+
+function ThemeToggle() {
+  const { settings, saveSettings, toast } = useApp();
+  const [dark, setDark] = useState(() => document.documentElement.dataset.theme === 'dark');
+  useEffect(() => {
+    const root = document.documentElement;
+    const mo = new MutationObserver(() => setDark(root.dataset.theme === 'dark'));
+    mo.observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+    return () => mo.disconnect();
+  }, []);
+  const toggle = (): void => {
+    const next = dark ? 'light' : 'dark';
+    applyTheme(next);
+    if (settings) saveSettings({ theme: next }).catch((e: unknown) => toast(errorMessage(e), true));
+  };
+  return (
+    <button className="pill icon" onClick={toggle} title="Alternar tema claro/escuro" aria-label="Alternar tema claro/escuro">
+      {dark ? <Sun size={18} /> : <Moon size={18} />}
+    </button>
+  );
+}
+
+function Foot() {
+  const { status, latest } = useApp();
+  if (status.state !== 'running') return <div className="side-foot">{status.message ?? ' '}</div>;
+  return <div className="side-foot">{latest ? `Sensores ao vivo · ${new Date(latest.t).toLocaleTimeString('pt-BR')}` : 'Aguardando sensores…'}</div>;
+}
+
+export function App() {
+  const { tab, setTab, unseenCrashes, toasts, status } = useApp();
+
+  const mainRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    mainRef.current?.scrollTo({ top: 0 });
+  }, [tab]);
+
+  useEffect(() => {
+    document.title = status.state === 'running' ? 'Zeno' : 'Zeno — serviço indisponível';
+  }, [status.state]);
+
+  return (
+    <div className="app">
+      <header className="top">
+        <div className="brand">
+          <span className="app-icon">
+            <ZenoLogo />
+          </span>
+          Zeno
+        </div>
+        <nav className="tabs" aria-label="Seções">
+          {TABS.map((t) => (
+            <button key={t.id} className={`nav${tab === t.id ? ' active' : ''}`} aria-current={tab === t.id ? 'page' : undefined} onClick={() => setTab(t.id)}>
+              {t.label}
+              {t.id === 'crashes' && unseenCrashes > 0 && tab !== 'crashes' ? <span className="dot" title={`${unseenCrashes} novo(s)`} /> : null}
+            </button>
+          ))}
+        </nav>
+        <div className="top-right">
+          <div className="top-actions">
+            <ServiceBadge />
+            <ThemeToggle />
+          </div>
+          <Foot />
+        </div>
+      </header>
+      <main ref={mainRef}>
+        {tab === 'painel' && <Dashboard />}
+        {tab === 'jogos' && <Games />}
+        {tab === 'crashes' && <Crashes />}
+        {tab === 'drivers' && <Drivers />}
+        {tab === 'ajustes' && <SettingsView />}
+      </main>
+      <div className="toast-stack" aria-live="polite">
+        {toasts.map((t) => (
+          <div key={t.id} className={`toast${t.error ? ' err' : ''}`}>
+            {t.text}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

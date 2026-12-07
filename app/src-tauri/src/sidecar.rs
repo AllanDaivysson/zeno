@@ -1,0 +1,402 @@
+//! Supervisão do serviço `zeno-service` (sidecar .NET).
+//!
+//! - Lê o stdout em JSON Lines e repassa cada mensagem ao frontend no evento `svc://message`.
+//! - `svc_send` escreve uma linha no stdin do serviço.
+//! - Se o processo morrer, reinicia com backoff exponencial (1s, 2s, 4s... máx. 30s) e emite
+//!   `svc://status` com `{ state: "restarting" | "running" | "failed", attempt, message }`.
+//! - Eventos `alert` e `crash.new` também viram notificações do Windows aqui no Rust, para que
+//!   funcionem mesmo com a janela principal escondida na bandeja.
+//!
+//! Contrato de inicialização do serviço:
+//!   `zeno-service.exe --presentmon "<caminho absoluto do PresentMon.exe>"`
+//!   e a variável de ambiente `ZENO_PRESENTMON=<mesmo caminho>`.
+//!   Ambos só são passados se o arquivo existir no diretório de recursos do app.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde_json::Value;
+use tauri::async_runtime::Receiver;
+use tauri::path::BaseDirectory;
+use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_shell::process::{CommandChild, CommandEvent};
+use tauri_plugin_shell::ShellExt;
+
+pub const EVENT_MESSAGE: &str = "svc://message";
+pub const EVENT_STATUS: &str = "svc://status";
+const SIDECAR_NAME: &str = "zeno-service";
+const PRESENTMON_RESOURCE: &str = "resources/PresentMon.exe";
+/// Após este número de reinícios seguidos sem estabilizar, o estado passa a `failed`
+/// (o supervisor continua tentando a cada 30s).
+const FAILED_AFTER_ATTEMPTS: u32 = 5;
+/// Tempo rodando sem cair para considerar o serviço estável e zerar o backoff.
+const STABLE_AFTER: Duration = Duration::from_secs(60);
+/// Ids de requisições originadas no próprio Rust (ex.: iniciar captura ao mostrar o overlay).
+/// Ficam numa faixa alta para não colidir com os ids incrementais do frontend; as respostas
+/// chegam ao frontend, que ignora ids desconhecidos.
+const INTERNAL_ID_BASE: u64 = 1_000_000_000;
+
+#[derive(Clone, Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SvcStatus {
+    pub state: &'static str,
+    pub attempt: u32,
+    pub message: Option<String>,
+}
+
+pub struct Sidecar {
+    child: Mutex<Option<CommandChild>>,
+    status: Mutex<SvcStatus>,
+    shutting_down: AtomicBool,
+    internal_id: AtomicU64,
+    log: Mutex<Option<File>>,
+}
+
+impl Default for Sidecar {
+    fn default() -> Self {
+        Self {
+            child: Mutex::new(None),
+            status: Mutex::new(SvcStatus {
+                state: "restarting",
+                attempt: 0,
+                message: Some("Iniciando o serviço…".into()),
+            }),
+            shutting_down: AtomicBool::new(false),
+            internal_id: AtomicU64::new(INTERNAL_ID_BASE),
+            log: Mutex::new(None),
+        }
+    }
+}
+
+impl Sidecar {
+    pub fn status(&self) -> SvcStatus {
+        lock(&self.status).clone()
+    }
+
+    /// Escreve uma linha JSON no stdin do serviço.
+    pub fn send_line(&self, json: &str) -> Result<(), String> {
+        let mut guard = lock(&self.child);
+        let child = guard
+            .as_mut()
+            .ok_or_else(|| "O serviço do Zeno não está em execução no momento.".to_string())?;
+        let mut line = json.trim_end().replace(['\r', '\n'], " ");
+        line.push('\n');
+        child
+            .write(line.as_bytes())
+            .map_err(|e| format!("Falha ao enviar comando ao serviço: {e}"))
+    }
+
+    /// Envia uma requisição originada no Rust (a resposta é ignorada).
+    pub fn send_internal(&self, method: &str, params: Value) -> Result<(), String> {
+        let id = self.internal_id.fetch_add(1, Ordering::Relaxed);
+        let msg = serde_json::json!({ "id": id, "method": method, "params": params });
+        self.send_line(&msg.to_string())
+    }
+
+    fn write_log(&self, text: &str) {
+        let mut guard = lock(&self.log);
+        if guard.is_none() {
+            *guard = open_log_file();
+        }
+        if let Some(file) = guard.as_mut() {
+            let _ = writeln!(file, "{text}");
+        }
+        #[cfg(debug_assertions)]
+        eprintln!("[zeno-service] {text}");
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// `%LOCALAPPDATA%\Zeno\logs\service-stderr.log` (truncado ao passar de 5 MB).
+fn open_log_file() -> Option<File> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    let dir = PathBuf::from(base).join("Zeno").join("logs");
+    fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("service-stderr.log");
+    let too_big = fs::metadata(&path).map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(false);
+    OpenOptions::new()
+        .create(true)
+        .append(!too_big)
+        .write(true)
+        .truncate(too_big)
+        .open(path)
+        .ok()
+}
+
+/// Atraso antes da tentativa `attempt` (1-based): 1s, 2s, 4s, 8s, 16s, 30s, 30s...
+pub fn backoff(attempt: u32) -> Duration {
+    let exp = attempt.saturating_sub(1).min(5);
+    Duration::from_secs((1u64 << exp).min(30))
+}
+
+/// Caminho absoluto do PresentMon empacotado como recurso, se existir.
+pub fn presentmon_path(app: &AppHandle) -> Option<PathBuf> {
+    let path = app.path().resolve(PRESENTMON_RESOURCE, BaseDirectory::Resource).ok()?;
+    path.is_file().then(|| strip_verbatim(path))
+}
+
+/// Remove o prefixo `\\?\` que o resolvedor de caminhos pode devolver no Windows.
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
+fn set_status(app: &AppHandle, state: &'static str, attempt: u32, message: Option<String>) {
+    let status = SvcStatus { state, attempt, message };
+    *lock(&app.state::<Sidecar>().status) = status.clone();
+    let _ = app.emit(EVENT_STATUS, status);
+}
+
+/// Inicia o supervisor numa thread dedicada.
+pub fn start(app: AppHandle) {
+    std::thread::Builder::new()
+        .name("zeno-sidecar".into())
+        .spawn(move || supervise(app))
+        .expect("falha ao criar a thread do supervisor do serviço");
+}
+
+fn supervise(app: AppHandle) {
+    let mut attempt: u32 = 0;
+    loop {
+        let sidecar = app.state::<Sidecar>();
+        if sidecar.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let started = Instant::now();
+        match spawn_child(&app) {
+            Ok(rx) => {
+                set_status(&app, "running", attempt, None);
+                let reason = pump(&app, rx);
+                lock(&sidecar.child).take();
+                if sidecar.shutting_down.load(Ordering::SeqCst) {
+                    return;
+                }
+                if started.elapsed() >= STABLE_AFTER {
+                    attempt = 0;
+                }
+                attempt += 1;
+                let delay = backoff(attempt);
+                sidecar.write_log(&format!("serviço encerrou ({reason}); nova tentativa em {}s", delay.as_secs()));
+                let state = if attempt >= FAILED_AFTER_ATTEMPTS { "failed" } else { "restarting" };
+                let message = format!(
+                    "O serviço parou ({reason}). Reiniciando em {}s…",
+                    delay.as_secs()
+                );
+                set_status(&app, state, attempt, Some(message));
+                std::thread::sleep(delay);
+            }
+            Err(err) => {
+                attempt += 1;
+                let delay = backoff(attempt);
+                sidecar.write_log(&format!("falha ao iniciar o serviço: {err}"));
+                set_status(
+                    &app,
+                    "failed",
+                    attempt,
+                    Some(format!(
+                        "Não foi possível iniciar o serviço: {err}. Nova tentativa em {}s.",
+                        delay.as_secs()
+                    )),
+                );
+                std::thread::sleep(delay);
+            }
+        }
+    }
+}
+
+fn spawn_child(app: &AppHandle) -> Result<Receiver<CommandEvent>, String> {
+    let mut cmd = app
+        .shell()
+        .sidecar(SIDECAR_NAME)
+        .map_err(|e| e.to_string())?
+        .set_raw_out(true)
+        // Job Object: matar o serviço também mata os filhos dele (PresentMon, winget...).
+        .set_process_group(true)
+        .kill_on_drop(true);
+    if let Some(pm) = presentmon_path(app) {
+        cmd = cmd
+            .arg("--presentmon")
+            .arg(pm.as_os_str())
+            .env("ZENO_PRESENTMON", pm.as_os_str());
+    }
+    let (rx, child) = cmd.spawn().map_err(|e| e.to_string())?;
+    *lock(&app.state::<Sidecar>().child) = Some(child);
+    Ok(rx)
+}
+
+/// Consome os eventos do processo até ele terminar. Retorna uma descrição do motivo.
+fn pump(app: &AppHandle, mut rx: Receiver<CommandEvent>) -> String {
+    let sidecar = app.state::<Sidecar>();
+    let mut out = LineBuffer::default();
+    let mut err = LineBuffer::default();
+    while let Some(event) = rx.blocking_recv() {
+        match event {
+            CommandEvent::Stdout(bytes) => {
+                for line in out.push(&bytes) {
+                    handle_line(app, &line);
+                }
+            }
+            CommandEvent::Stderr(bytes) => {
+                for line in err.push(&bytes) {
+                    sidecar.write_log(&line);
+                }
+            }
+            CommandEvent::Error(e) => sidecar.write_log(&format!("erro de E/S: {e}")),
+            CommandEvent::Terminated(payload) => {
+                if let Some(line) = out.flush() {
+                    handle_line(app, &line);
+                }
+                return match payload.code {
+                    Some(code) => format!("código de saída {code}"),
+                    None => "encerrado pelo sistema".to_string(),
+                };
+            }
+            _ => {}
+        }
+    }
+    "canal de saída fechado".to_string()
+}
+
+fn handle_line(app: &AppHandle, line: &str) {
+    match serde_json::from_str::<Value>(line) {
+        Ok(msg) => {
+            notify_if_needed(app, &msg);
+            let _ = app.emit(EVENT_MESSAGE, msg);
+        }
+        Err(_) => app
+            .state::<Sidecar>()
+            .write_log(&format!("linha inválida no stdout: {line}")),
+    }
+}
+
+/// Divide um fluxo de bytes em linhas UTF-8 (separadas por `\n`, com `\r` opcional).
+#[derive(Default)]
+pub struct LineBuffer {
+    buf: Vec<u8>,
+}
+
+impl LineBuffer {
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.buf.extend_from_slice(bytes);
+        let mut lines = Vec::new();
+        while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+            let raw: Vec<u8> = self.buf.drain(..=pos).collect();
+            let text = String::from_utf8_lossy(&raw).trim().to_string();
+            if !text.is_empty() {
+                lines.push(text);
+            }
+        }
+        lines
+    }
+
+    pub fn flush(&mut self) -> Option<String> {
+        let text = String::from_utf8_lossy(&self.buf).trim().to_string();
+        self.buf.clear();
+        (!text.is_empty()).then_some(text)
+    }
+}
+
+/// Texto da notificação para eventos `alert` e `crash.new`; `None` para os demais.
+pub fn notification_for(msg: &Value) -> Option<(String, String)> {
+    let event = msg.get("event")?.as_str()?;
+    let data = msg.get("data")?;
+    match event {
+        "alert" => {
+            let kind = data.get("kind")?.as_str()?;
+            let value = data.get("value")?.as_f64()?;
+            let limit = data.get("limit")?.as_f64()?;
+            let part = match kind {
+                "cpuTemp" => "CPU",
+                "gpuTemp" => "GPU",
+                _ => return None,
+            };
+            Some((
+                format!("Temperatura alta na {part}"),
+                format!("A {part} chegou a {value:.0} °C (limite configurado: {limit:.0} °C)."),
+            ))
+        }
+        "crash.new" => {
+            let title = data.get("title").and_then(Value::as_str).unwrap_or("Novo problema detectado");
+            let summary = data.get("summary").and_then(Value::as_str).unwrap_or("");
+            let body = if summary.is_empty() {
+                "Abra o Zeno para ver detalhes e como resolver.".to_string()
+            } else {
+                summary.chars().take(180).collect()
+            };
+            Some((format!("Zeno: {title}"), body))
+        }
+        _ => None,
+    }
+}
+
+fn notify_if_needed(app: &AppHandle, msg: &Value) {
+    if let Some((title, body)) = notification_for(msg) {
+        if let Err(e) = app.notification().builder().title(title).body(body).show() {
+            app.state::<Sidecar>().write_log(&format!("falha ao mostrar notificação: {e}"));
+        }
+    }
+}
+
+/// Encerra o serviço ao sair do app (o Job Object leva junto os processos filhos).
+pub fn shutdown(app: &AppHandle) {
+    let sidecar = app.state::<Sidecar>();
+    sidecar.shutting_down.store(true, Ordering::SeqCst);
+    let child = lock(&sidecar.child).take();
+    if let Some(child) = child {
+        let _ = child.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_dobra_ate_30s() {
+        let secs: Vec<u64> = (1..=8).map(|a| backoff(a).as_secs()).collect();
+        assert_eq!(secs, vec![1, 2, 4, 8, 16, 30, 30, 30]);
+    }
+
+    #[test]
+    fn line_buffer_junta_pedacos_e_ignora_cr() {
+        let mut lb = LineBuffer::default();
+        assert!(lb.push(b"{\"a\":").is_empty());
+        assert_eq!(lb.push(b"1}\r\n{\"b\":2}\n\n{\"c\""), vec!["{\"a\":1}", "{\"b\":2}"]);
+        assert_eq!(lb.flush(), Some("{\"c\"".to_string()));
+        assert_eq!(lb.flush(), None);
+    }
+
+    #[test]
+    fn notificacoes() {
+        let alert = serde_json::json!({"event":"alert","data":{"kind":"gpuTemp","value":88.4,"limit":85}});
+        let (t, b) = notification_for(&alert).unwrap();
+        assert_eq!(t, "Temperatura alta na GPU");
+        assert!(b.contains("88 °C") && b.contains("85 °C"));
+        let crash = serde_json::json!({"event":"crash.new","data":{"title":"Tela azul","summary":"x"}});
+        assert_eq!(notification_for(&crash).unwrap().0, "Zeno: Tela azul");
+        let sensors = serde_json::json!({"event":"sensors","data":{}});
+        assert!(notification_for(&sensors).is_none());
+        let response = serde_json::json!({"id":1,"result":{}});
+        assert!(notification_for(&response).is_none());
+    }
+
+    #[test]
+    fn remove_prefixo_verbatim() {
+        assert_eq!(
+            strip_verbatim(PathBuf::from(r"\\?\C:\Program Files\Zeno\resources\PresentMon.exe")),
+            PathBuf::from(r"C:\Program Files\Zeno\resources\PresentMon.exe")
+        );
+    }
+}

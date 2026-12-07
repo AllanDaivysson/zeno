@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-overlay-get-config"
+description = "Enables the overlay_get_config command without any pre-configured scope."
+commands.allow = ["overlay_get_config"]
+
+[[permission]]
+identifier = "deny-overlay-get-config"
+description = "Denies the overlay_get_config command without any pre-configured scope."
+commands.deny = ["overlay_get_config"]

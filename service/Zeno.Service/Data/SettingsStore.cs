@@ -1,0 +1,236 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Zeno.Service.Protocol;
+
+namespace Zeno.Service.Data;
+
+public sealed class AlertSettings
+{
+    public bool Enabled { get; set; } = true;
+    public double CpuTempLimit { get; set; } = 90;
+    public double GpuTempLimit { get; set; } = 85;
+}
+
+public sealed class OverlaySettings
+{
+    public string Hotkey { get; set; } = "Shift+F10";
+    public string Position { get; set; } = "top-left";
+    public bool UseRtss { get; set; }
+    public List<string> Items { get; set; } = new() { "fps", "frametime", "cpu", "gpu", "temps" };
+}
+
+public sealed class Settings
+{
+    public AlertSettings Alerts { get; set; } = new();
+    public bool HistoryEnabled { get; set; } = true;
+    public OverlaySettings Overlay { get; set; } = new();
+    public bool Autostart { get; set; }
+    public string Theme { get; set; } = "system";
+
+    /// <summary>Somente leitura para o app: indica se há chave da API salva. A chave nunca sai do serviço.</summary>
+    public bool AiKeySet { get; set; }
+
+    public Settings Clone() => JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(this, Json.Options), Json.Options)!;
+}
+
+/// <summary>
+/// Persiste settings.json e a chave da API Claude (criptografada com DPAPI, escopo CurrentUser) em
+/// %LOCALAPPDATA%\Zeno. Thread-safe.
+/// </summary>
+public sealed class SettingsStore
+{
+    public static readonly string[] Positions = { "top-left", "top-right", "bottom-left", "bottom-right" };
+    public static readonly string[] OverlayItems = { "fps", "frametime", "cpu", "gpu", "ram", "vram", "temps", "clocks" };
+    public static readonly string[] Themes = { "light", "dark", "system" };
+
+    private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("Zeno.Service.AiKey.v1");
+
+    private readonly string _settingsPath;
+    private readonly string _keyPath;
+    private readonly object _lock = new();
+    private Settings _current;
+
+    public event Action<Settings>? Changed;
+
+    public SettingsStore(string dataDir)
+    {
+        _settingsPath = Path.Combine(dataDir, "settings.json");
+        _keyPath = Path.Combine(dataDir, "aikey.bin");
+        _current = Load();
+    }
+
+    public Settings Get()
+    {
+        lock (_lock)
+        {
+            var s = _current.Clone();
+            s.AiKeySet = File.Exists(_keyPath);
+            return s;
+        }
+    }
+
+    private Settings Load()
+    {
+        try
+        {
+            if (File.Exists(_settingsPath))
+            {
+                var s = JsonSerializer.Deserialize<Settings>(File.ReadAllText(_settingsPath), Json.Options);
+                if (s != null)
+                {
+                    Sanitize(s);
+                    return s;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        {
+            Log.Warn("settings.json ilegível, usando padrões: " + ex.Message);
+        }
+        return new Settings();
+    }
+
+    private static void Sanitize(Settings s)
+    {
+        s.Alerts ??= new AlertSettings();
+        s.Overlay ??= new OverlaySettings();
+        s.Overlay.Items ??= new List<string>();
+        s.Overlay.Items = s.Overlay.Items.Where(i => OverlayItems.Contains(i)).Distinct().ToList();
+        if (!Positions.Contains(s.Overlay.Position)) s.Overlay.Position = "top-left";
+        if (string.IsNullOrWhiteSpace(s.Overlay.Hotkey)) s.Overlay.Hotkey = "Shift+F10";
+        if (!Themes.Contains(s.Theme)) s.Theme = "system";
+        s.Alerts.CpuTempLimit = Math.Clamp(s.Alerts.CpuTempLimit, 40, 115);
+        s.Alerts.GpuTempLimit = Math.Clamp(s.Alerts.GpuTempLimit, 40, 115);
+    }
+
+    /// <summary>Aplica um Partial&lt;Settings&gt; (+ aiKey opcional). Campos ausentes ficam como estão.</summary>
+    public Settings Apply(JsonElement patch)
+    {
+        if (patch.ValueKind != JsonValueKind.Object)
+            throw new ServiceException("invalid_params", "Parâmetros de configurações inválidos.");
+
+        Settings snapshot;
+        lock (_lock)
+        {
+            var s = _current.Clone();
+
+            if (patch.TryGetProperty("alerts", out var a) && a.ValueKind == JsonValueKind.Object)
+            {
+                if (TryBool(a, "enabled", out var en)) s.Alerts.Enabled = en;
+                if (TryNum(a, "cpuTempLimit", out var c)) s.Alerts.CpuTempLimit = RequireRange(c, 40, 115, "Limite de temperatura da CPU");
+                if (TryNum(a, "gpuTempLimit", out var g)) s.Alerts.GpuTempLimit = RequireRange(g, 40, 115, "Limite de temperatura da GPU");
+            }
+            if (TryBool(patch, "historyEnabled", out var h)) s.HistoryEnabled = h;
+            if (TryBool(patch, "autostart", out var au)) s.Autostart = au;
+            if (patch.TryGetProperty("theme", out var th))
+            {
+                var t = th.ValueKind == JsonValueKind.String ? th.GetString() : null;
+                if (t == null || !Themes.Contains(t)) throw new ServiceException("invalid_params", "Tema inválido (use light, dark ou system).");
+                s.Theme = t;
+            }
+            if (patch.TryGetProperty("overlay", out var o) && o.ValueKind == JsonValueKind.Object)
+            {
+                if (o.TryGetProperty("hotkey", out var hk))
+                {
+                    var v = hk.ValueKind == JsonValueKind.String ? hk.GetString() : null;
+                    if (string.IsNullOrWhiteSpace(v)) throw new ServiceException("invalid_params", "Atalho do overlay inválido.");
+                    s.Overlay.Hotkey = v.Trim();
+                }
+                if (o.TryGetProperty("position", out var pos))
+                {
+                    var v = pos.ValueKind == JsonValueKind.String ? pos.GetString() : null;
+                    if (v == null || !Positions.Contains(v)) throw new ServiceException("invalid_params", "Posição do overlay inválida.");
+                    s.Overlay.Position = v;
+                }
+                if (TryBool(o, "useRtss", out var ur)) s.Overlay.UseRtss = ur;
+                if (o.TryGetProperty("items", out var items))
+                {
+                    if (items.ValueKind != JsonValueKind.Array) throw new ServiceException("invalid_params", "Itens do overlay inválidos.");
+                    var list = new List<string>();
+                    foreach (var it in items.EnumerateArray())
+                    {
+                        var v = it.ValueKind == JsonValueKind.String ? it.GetString() : null;
+                        if (v == null || !OverlayItems.Contains(v)) throw new ServiceException("invalid_params", $"Item de overlay desconhecido: {it}.");
+                        if (!list.Contains(v)) list.Add(v);
+                    }
+                    s.Overlay.Items = list;
+                }
+            }
+
+            if (patch.TryGetProperty("aiKey", out var key))
+            {
+                var k = key.ValueKind == JsonValueKind.String ? key.GetString()?.Trim() : null;
+                if (string.IsNullOrEmpty(k)) DeleteKey();
+                else SaveKey(k);
+            }
+
+            Save(s);
+            _current = s;
+            snapshot = s.Clone();
+            snapshot.AiKeySet = File.Exists(_keyPath);
+        }
+        Changed?.Invoke(snapshot);
+        return snapshot;
+    }
+
+    private void Save(Settings s)
+    {
+        s.AiKeySet = false; // nunca persistido; calculado a partir do arquivo da chave
+        var tmp = _settingsPath + ".tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(s, new JsonSerializerOptions(Json.Options) { WriteIndented = true }));
+        File.Move(tmp, _settingsPath, overwrite: true);
+    }
+
+    public string? GetAiKey()
+    {
+        lock (_lock)
+        {
+            if (!File.Exists(_keyPath)) return null;
+            try
+            {
+                var plain = ProtectedData.Unprotect(File.ReadAllBytes(_keyPath), Entropy, DataProtectionScope.CurrentUser);
+                return Encoding.UTF8.GetString(plain);
+            }
+            catch (CryptographicException ex)
+            {
+                Log.Warn("Não foi possível descriptografar a chave da API (outro usuário/máquina?): " + ex.Message);
+                return null;
+            }
+        }
+    }
+
+    private void SaveKey(string key)
+    {
+        var enc = ProtectedData.Protect(Encoding.UTF8.GetBytes(key), Entropy, DataProtectionScope.CurrentUser);
+        File.WriteAllBytes(_keyPath, enc);
+    }
+
+    private void DeleteKey()
+    {
+        if (File.Exists(_keyPath)) File.Delete(_keyPath);
+    }
+
+    private static bool TryBool(JsonElement obj, string name, out bool value)
+    {
+        value = false;
+        if (!obj.TryGetProperty(name, out var v)) return false;
+        if (v.ValueKind == JsonValueKind.True) { value = true; return true; }
+        if (v.ValueKind == JsonValueKind.False) return true;
+        throw new ServiceException("invalid_params", $"Campo \"{name}\" deve ser verdadeiro ou falso.");
+    }
+
+    private static bool TryNum(JsonElement obj, string name, out double value)
+    {
+        value = 0;
+        if (!obj.TryGetProperty(name, out var v)) return false;
+        if (v.ValueKind == JsonValueKind.Number) { value = v.GetDouble(); return true; }
+        throw new ServiceException("invalid_params", $"Campo \"{name}\" deve ser numérico.");
+    }
+
+    private static double RequireRange(double v, double min, double max, string label)
+    {
+        if (v < min || v > max) throw new ServiceException("invalid_params", $"{label} deve estar entre {min} e {max} °C.");
+        return v;
+    }
+}

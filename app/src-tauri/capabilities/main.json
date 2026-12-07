@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "Janela principal: ponte com o serviço, overlay, autostart, eventos e versão do app.",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "allow-svc-send",
+    "allow-svc-status",
+    "allow-overlay-configure",
+    "allow-overlay-get-config",
+    "allow-overlay-set-active",
+    "allow-overlay-is-active",
+    "allow-set-autostart",
+    "allow-get-autostart"
+  ]
+}

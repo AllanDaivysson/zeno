@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-svc-status"
+description = "Enables the svc_status command without any pre-configured scope."
+commands.allow = ["svc_status"]
+
+[[permission]]
+identifier = "deny-svc-status"
+description = "Denies the svc_status command without any pre-configured scope."
+commands.deny = ["svc_status"]

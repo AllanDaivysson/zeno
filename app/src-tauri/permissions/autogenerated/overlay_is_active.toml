@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-overlay-is-active"
+description = "Enables the overlay_is_active command without any pre-configured scope."
+commands.allow = ["overlay_is_active"]
+
+[[permission]]
+identifier = "deny-overlay-is-active"
+description = "Denies the overlay_is_active command without any pre-configured scope."
+commands.deny = ["overlay_is_active"]
