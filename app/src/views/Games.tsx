@@ -33,7 +33,9 @@ function LivePanel({ frames, latest }: { frames: GameFrame[]; latest: GameFrame 
               <span className="live-dot" aria-hidden="true" />
               {latest.process}
             </span>
-            <span className="sub">PID {latest.pid}</span>
+            <span className="sub" title="Aplicativo em primeiro plano que está desenhando frames (pode não ser um jogo)">
+              PID {latest.pid}
+            </span>
           </div>
           <div className="fps-hero">
             <div className="fps-num">
@@ -50,7 +52,7 @@ function LivePanel({ frames, latest }: { frames: GameFrame[]; latest: GameFrame 
           <p className="note">1% e 0,1% low calculados numa janela móvel de 30 segundos.</p>
         </Card>
         <Card>
-          <h2>Hardware durante o jogo</h2>
+          <h2>Hardware durante a captura</h2>
           <div className="tiles">
             <Tile label="CPU" value={f.pct(latest.cpuLoadPct)} alt={`${f.temp(latest.cpuTempC)} · ${f.clock(latest.cpuClockMhz)}`} />
             <Tile label="GPU" value={f.pct(latest.gpuLoadPct)} alt={`${f.temp(latest.gpuTempC)} · ${f.mhz(latest.gpuCoreClockMhz)} / ${f.mhz(latest.gpuMemClockMhz)}`} />

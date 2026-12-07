@@ -26,6 +26,9 @@ const SOURCE: Record<DriverUpdate['source'], string> = {
   winget: 'Fabricante (winget)'
 };
 
+/** Tamanho do download: pacotes de driver pequenos (KB) não devem aparecer como "0 MB". */
+const size = (mb: number): string => (mb > 0 && mb < 1 ? 'menos de 1 MB' : f.mb(mb));
+
 function ProgressBox({ progress, title }: { progress: DriversProgress | null; title: string }) {
   const pct = progress ? f.clamp(progress.percent, 0, 100) : null;
   return (
@@ -106,7 +109,7 @@ function InstallModal({
                     <div className="u-sub">
                       {device.deviceName} · {SOURCE[update.source]}
                       {update.version ? ` · versão ${update.version}` : ''}
-                      {update.sizeMb != null ? ` · ${f.mb(update.sizeMb)}` : ''}
+                      {update.sizeMb != null ? ` · ${size(update.sizeMb)}` : ''}
                     </div>
                   </div>
                 </div>
@@ -203,7 +206,7 @@ function DeviceRow({ d, selected, onToggle }: { d: DriverDevice; selected: Set<s
             <div className="u-sub">
               {SOURCE[u.source]}
               {u.version ? ` · versão ${u.version}` : ''}
-              {u.sizeMb != null ? ` · ${f.mb(u.sizeMb)}` : ''}
+              {u.sizeMb != null ? ` · ${size(u.sizeMb)}` : ''}
             </div>
           </div>
           {u.recommended ? <Badge level="accent">Recomendado</Badge> : u.source === 'winget' ? <Badge level="neutral">Opcional</Badge> : null}

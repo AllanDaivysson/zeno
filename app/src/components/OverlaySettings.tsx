@@ -55,6 +55,8 @@ function HotkeyField({ value, onChange }: { value: string; onChange: (v: string)
 export function OverlaySettings({ compact }: { compact?: boolean }) {
   const { settings, settingsError, reloadSettings, saveSettings, toast, running, rtss, refreshRtss, overlayActive, host, hotkeyError } = useApp();
   const [busy, setBusy] = useState(false);
+  /** Recusa do serviço ao salvar o atalho (`invalid_params` para combinações inválidas). */
+  const [hotkeySaveError, setHotkeySaveError] = useState<string | null>(null);
 
   if (!settings) {
     return (
@@ -68,10 +70,12 @@ export function OverlaySettings({ compact }: { compact?: boolean }) {
 
   const save = async (patch: Partial<Settings['overlay']>): Promise<void> => {
     setBusy(true);
+    if (patch.hotkey !== undefined) setHotkeySaveError(null);
     try {
       await saveSettings({ overlay: { ...ov, ...patch } });
     } catch (e) {
-      toast(errorMessage(e), true);
+      if (patch.hotkey !== undefined) setHotkeySaveError(`O atalho "${patch.hotkey}" não foi salvo: ${errorMessage(e)}`);
+      else toast(errorMessage(e), true);
     } finally {
       setBusy(false);
     }
@@ -111,9 +115,9 @@ export function OverlaySettings({ compact }: { compact?: boolean }) {
         </div>
         <HotkeyField value={ov.hotkey} onChange={(hotkey) => void save({ hotkey })} />
       </div>
-      {hotkeyError ? (
-        <div className="help" role="alert" style={{ color: 'var(--error-ink)', marginTop: -4, marginBottom: 8 }}>
-          {hotkeyError} Escolha outra combinação.
+      {hotkeySaveError || hotkeyError ? (
+        <div id="hotkey-error" className="help" role="alert" style={{ color: 'var(--error-ink)', marginTop: -4, marginBottom: 8 }}>
+          {hotkeySaveError ?? hotkeyError} Escolha outra combinação.
         </div>
       ) : null}
       <div className="setting">

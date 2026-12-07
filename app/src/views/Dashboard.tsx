@@ -14,27 +14,31 @@ function SensorsBanner({ frame }: { frame: SensorFrame }) {
   const { toast } = useApp();
   if (frame.sensorsAvailable) return null;
   const cmd = 'winget install namazso.PawnIO';
+  // O hint do serviço diz o que falta: instalar o PawnIO ou só rodar como administrador.
+  const needsInstall = !frame.sensorsHint || frame.sensorsHint.includes('winget');
   return (
     <div className="banner" role="status">
       <ShieldAlert size={20} />
       <div>
         <b>Temperaturas e alguns clocks estão indisponíveis</b>
         {frame.sensorsHint ?? 'O driver de sensores de baixo nível (PawnIO) não está disponível neste PC.'}
-        <div className="row">
-          <code>{cmd}</code>
-          <button
-            className="btn small"
-            onClick={() =>
-              navigator.clipboard.writeText(cmd).then(
-                () => toast('Comando copiado.'),
-                () => toast('Não foi possível copiar.', true)
-              )
-            }
-          >
-            <Copy size={13} /> Copiar comando
-          </button>
-          <span className="help">Depois de instalar, reinicie o Zeno.</span>
-        </div>
+        {needsInstall ? (
+          <div className="row">
+            <code>{cmd}</code>
+            <button
+              className="btn small"
+              onClick={() =>
+                navigator.clipboard.writeText(cmd).then(
+                  () => toast('Comando copiado.'),
+                  () => toast('Não foi possível copiar.', true)
+                )
+              }
+            >
+              <Copy size={13} /> Copiar comando
+            </button>
+            <span className="help">Depois de instalar, reinicie o Zeno.</span>
+          </div>
+        ) : null}
       </div>
     </div>
   );
