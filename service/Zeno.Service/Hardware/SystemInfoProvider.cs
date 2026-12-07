@@ -18,8 +18,12 @@ public sealed class SystemInfoProvider
             if (_cached == null || _cached.IsFaulted) _cached = Task.Run(Collect);
             t = _cached;
         }
-        return t.ContinueWith(r => r.Result with { UptimeSec = Environment.TickCount64 / 1000 }, TaskScheduler.Default);
+        return WithUptime(t);
     }
+
+    // await (e não ContinueWith + .Result) para propagar a exceção original em vez de AggregateException.
+    private static async Task<SystemInfo> WithUptime(Task<SystemInfo> t) =>
+        (await t.ConfigureAwait(false)) with { UptimeSec = Environment.TickCount64 / 1000 };
 
     /// <summary>Frequência configurada da RAM (MHz) — usada pelos sensores.</summary>
     public async Task<int?> RamClockMhzAsync()

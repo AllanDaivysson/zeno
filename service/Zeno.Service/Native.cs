@@ -140,6 +140,10 @@ internal static partial class Native
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
 
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool CloseHandle(IntPtr handle);
+
     private static IntPtr _killOnCloseJob;
     private static readonly object JobLock = new();
 
@@ -165,7 +169,11 @@ internal static partial class Native
                 {
                     Marshal.StructureToPtr(info, ptr, false);
                     if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, ptr, (uint)len))
-                        throw new Win32Exception(Marshal.GetLastWin32Error());
+                    {
+                        var err = Marshal.GetLastWin32Error();
+                        CloseHandle(job);
+                        throw new Win32Exception(err);
+                    }
                 }
                 finally
                 {

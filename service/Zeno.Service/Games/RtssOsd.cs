@@ -65,9 +65,16 @@ public sealed class RtssOsd : IDisposable
     public static object Status()
     {
         var path = FindInstall();
-        bool running = Process.GetProcessesByName("RTSS").Length > 0;
+        bool running = IsRunning();
         if (path != null) return new { installed = true, running, path };
         return new { installed = false, running };
+    }
+
+    private static bool IsRunning()
+    {
+        var procs = Process.GetProcessesByName("RTSS");
+        foreach (var p in procs) p.Dispose();
+        return procs.Length > 0;
     }
 
     private static string? FindInstall()
@@ -93,7 +100,7 @@ public sealed class RtssOsd : IDisposable
             {
                 if (FindInstall() == null)
                     throw new ServiceException("rtss_not_installed", "O RivaTuner Statistics Server não está instalado.");
-                if (Process.GetProcessesByName("RTSS").Length == 0)
+                if (!IsRunning())
                     throw new ServiceException("rtss_not_running", "O RivaTuner Statistics Server está instalado, mas não está em execução. Abra o RTSS e tente novamente.");
                 if (!UpdateOsd(BuildText()))
                     throw new ServiceException("rtss_unavailable", "Não foi possível acessar a memória compartilhada do RTSS (versão incompatível ou sem slot livre).");

@@ -515,7 +515,13 @@ public sealed partial class SensorService : IDisposable
     public void Dispose()
     {
         _cts.Cancel();
-        if (_thread.IsAlive) _thread.Join(3000);
+        if (_thread.IsAlive && !_thread.Join(3000))
+        {
+            // A thread ainda está dentro de uma leitura (LHM/WMI lento): fechar o LHM e os contadores agora correria com
+            // ela. O processo está encerrando; o SO libera tudo.
+            Log.Warn("Thread de sensores não terminou a tempo; recursos não foram fechados.");
+            return;
+        }
         try
         {
             _computer?.Close();
