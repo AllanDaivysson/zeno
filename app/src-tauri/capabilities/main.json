@@ -4,7 +4,8 @@
   "description": "Janela principal: ponte com o serviço, overlay, autostart, eventos e versão do app.",
   "windows": ["main"],
   "permissions": [
-    "core:default",
+    "core:event:default",
+    "core:app:allow-version",
     "allow-svc-send",
     "allow-svc-status",
     "allow-overlay-configure",

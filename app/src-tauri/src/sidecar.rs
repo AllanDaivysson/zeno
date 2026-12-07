@@ -5,13 +5,18 @@
 //! - Se o processo morrer, reinicia com backoff exponencial (1s, 2s, 4s... máx. 30s) e emite
 //!   `svc://status` com `{ state: "restarting" | "running" | "failed", attempt, message }`.
 //! - Eventos `alert` e `crash.new` também viram notificações do Windows aqui no Rust, para que
-//!   funcionem mesmo com a janela principal escondida na bandeja.
+//!   funcionem mesmo com a janela principal escondida na bandeja. Vários `crash.new` seguidos
+//!   (o serviço reporta na inicialização os crashes de kernel desde a última execução) viram uma
+//!   única notificação agrupada.
+//! - Requisições internas (ids >= `INTERNAL_ID_BASE`, ex.: `rtss.setEnabled` do overlay) têm a
+//!   resposta tratada aqui e não são repassadas ao frontend.
 //!
 //! Contrato de inicialização do serviço:
 //!   `zeno-service.exe --presentmon "<caminho absoluto do PresentMon.exe>"`
 //!   e a variável de ambiente `ZENO_PRESENTMON=<mesmo caminho>`.
 //!   Ambos só são passados se o arquivo existir no diretório de recursos do app.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -41,6 +46,8 @@ const STABLE_AFTER: Duration = Duration::from_secs(60);
 /// Ficam numa faixa alta para não colidir com os ids incrementais do frontend; as respostas
 /// chegam ao frontend, que ignora ids desconhecidos.
 const INTERNAL_ID_BASE: u64 = 1_000_000_000;
+/// Janela para juntar vários `crash.new` numa notificação só.
+const CRASH_BATCH_WINDOW: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -48,13 +55,21 @@ pub struct SvcStatus {
     pub state: &'static str,
     pub attempt: u32,
     pub message: Option<String>,
+    /// Cresce a cada mudança: o frontend descarta estados mais antigos que o último visto
+    /// (a resposta de `svc_status` pode chegar depois de um evento `svc://status` mais novo).
+    pub seq: u64,
 }
+
+/// Requisição interna aguardando resposta: método e parâmetros enviados.
+type InternalRequest = (String, Value);
 
 pub struct Sidecar {
     child: Mutex<Option<CommandChild>>,
     status: Mutex<SvcStatus>,
     shutting_down: AtomicBool,
     internal_id: AtomicU64,
+    internal_pending: Mutex<HashMap<u64, InternalRequest>>,
+    crash_batch: Mutex<Vec<(String, String)>>,
     log: Mutex<Option<File>>,
 }
 
@@ -66,9 +81,12 @@ impl Default for Sidecar {
                 state: "restarting",
                 attempt: 0,
                 message: Some("Iniciando o serviço…".into()),
+                seq: 0,
             }),
             shutting_down: AtomicBool::new(false),
             internal_id: AtomicU64::new(INTERNAL_ID_BASE),
+            internal_pending: Mutex::new(HashMap::new()),
+            crash_batch: Mutex::new(Vec::new()),
             log: Mutex::new(None),
         }
     }
@@ -92,11 +110,16 @@ impl Sidecar {
             .map_err(|e| format!("Falha ao enviar comando ao serviço: {e}"))
     }
 
-    /// Envia uma requisição originada no Rust (a resposta é ignorada).
+    /// Envia uma requisição originada no Rust; a resposta é tratada em `handle_internal_response`.
     pub fn send_internal(&self, method: &str, params: Value) -> Result<(), String> {
         let id = self.internal_id.fetch_add(1, Ordering::Relaxed);
         let msg = serde_json::json!({ "id": id, "method": method, "params": params });
-        self.send_line(&msg.to_string())
+        lock(&self.internal_pending).insert(id, (method.to_string(), params));
+        let result = self.send_line(&msg.to_string());
+        if result.is_err() {
+            lock(&self.internal_pending).remove(&id);
+        }
+        result
     }
 
     fn write_log(&self, text: &str) {
@@ -154,8 +177,12 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
 }
 
 fn set_status(app: &AppHandle, state: &'static str, attempt: u32, message: Option<String>) {
-    let status = SvcStatus { state, attempt, message };
-    *lock(&app.state::<Sidecar>().status) = status.clone();
+    let sidecar = app.state::<Sidecar>();
+    let status = {
+        let mut guard = lock(&sidecar.status);
+        *guard = SvcStatus { state, attempt, message, seq: guard.seq + 1 };
+        guard.clone()
+    };
     let _ = app.emit(EVENT_STATUS, status);
 }
 
@@ -178,8 +205,14 @@ fn supervise(app: AppHandle) {
         match spawn_child(&app) {
             Ok(rx) => {
                 set_status(&app, "running", attempt, None);
+                if attempt > 0 {
+                    // Serviço novo não sabe do overlay ativo: reaplica (captura de FPS / RTSS).
+                    crate::overlay::reapply(&app);
+                }
                 let reason = pump(&app, rx);
+                // Soltar o filho fecha o Job Object e leva junto processos órfãos (PresentMon...).
                 lock(&sidecar.child).take();
+                lock(&sidecar.internal_pending).clear();
                 if sidecar.shutting_down.load(Ordering::SeqCst) {
                     return;
                 }
@@ -272,12 +305,32 @@ fn pump(app: &AppHandle, mut rx: Receiver<CommandEvent>) -> String {
 fn handle_line(app: &AppHandle, line: &str) {
     match serde_json::from_str::<Value>(line) {
         Ok(msg) => {
+            if let Some(id) = msg.get("id").and_then(Value::as_u64).filter(|id| *id >= INTERNAL_ID_BASE) {
+                handle_internal_response(app, id, &msg);
+                return;
+            }
             notify_if_needed(app, &msg);
             let _ = app.emit(EVENT_MESSAGE, msg);
         }
         Err(_) => app
             .state::<Sidecar>()
             .write_log(&format!("linha inválida no stdout: {line}")),
+    }
+}
+
+/// Resposta de uma requisição interna. Hoje só importa a falha de `rtss.setEnabled(true)`
+/// (`rtss_not_installed` | `rtss_not_running` | `rtss_unavailable`): o overlay volta para a
+/// janela própria em vez de ficar invisível.
+fn handle_internal_response(app: &AppHandle, id: u64, msg: &Value) {
+    let sidecar = app.state::<Sidecar>();
+    let Some((method, params)) = lock(&sidecar.internal_pending).remove(&id) else { return };
+    let Some(error) = msg.get("error") else { return };
+    let code = error.get("code").and_then(Value::as_str).unwrap_or("error");
+    let message = error.get("message").and_then(Value::as_str).unwrap_or("").to_string();
+    sidecar.write_log(&format!("requisição interna {method} falhou: {code} {message}"));
+    let enabling = params.get("enabled").and_then(Value::as_bool) == Some(true);
+    if method == "rtss.setEnabled" && enabling {
+        crate::overlay::rtss_failed(app, &message);
     }
 }
 
@@ -341,11 +394,57 @@ pub fn notification_for(msg: &Value) -> Option<(String, String)> {
     }
 }
 
-fn notify_if_needed(app: &AppHandle, msg: &Value) {
-    if let Some((title, body)) = notification_for(msg) {
-        if let Err(e) = app.notification().builder().title(title).body(body).show() {
-            app.state::<Sidecar>().write_log(&format!("falha ao mostrar notificação: {e}"));
+/// Junta vários crashes numa notificação: "3 novos problemas detectados" + os primeiros títulos.
+pub fn crash_batch_notification(items: &[(String, String)]) -> Option<(String, String)> {
+    match items {
+        [] => None,
+        [single] => Some(single.clone()),
+        many => {
+            let titles: Vec<&str> = many
+                .iter()
+                .map(|(t, _)| t.strip_prefix("Zeno: ").unwrap_or(t))
+                .take(3)
+                .collect();
+            let rest = many.len().saturating_sub(titles.len());
+            let mut body = titles.join(" · ");
+            if rest > 0 {
+                body.push_str(&format!(" e mais {rest}"));
+            }
+            body.push_str(". Abra o Zeno para ver detalhes e como resolver.");
+            Some((format!("Zeno: {} novos problemas detectados", many.len()), body))
         }
+    }
+}
+
+fn show_notification(app: &AppHandle, title: String, body: String) {
+    if let Err(e) = app.notification().builder().title(title).body(body).show() {
+        app.state::<Sidecar>().write_log(&format!("falha ao mostrar notificação: {e}"));
+    }
+}
+
+fn notify_if_needed(app: &AppHandle, msg: &Value) {
+    let Some((title, body)) = notification_for(msg) else { return };
+    if msg.get("event").and_then(Value::as_str) != Some("crash.new") {
+        show_notification(app, title, body);
+        return;
+    }
+    // crash.new: o primeiro da rajada agenda a notificação; os seguintes só entram no lote.
+    let sidecar = app.state::<Sidecar>();
+    let first = {
+        let mut batch = lock(&sidecar.crash_batch);
+        batch.push((title, body));
+        batch.len() == 1
+    };
+    if first {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(CRASH_BATCH_WINDOW);
+            let sidecar = app.state::<Sidecar>();
+            let items = std::mem::take(&mut *lock(&sidecar.crash_batch));
+            if let Some((title, body)) = crash_batch_notification(&items) {
+                show_notification(&app, title, body);
+            }
+        });
     }
 }
 
@@ -353,6 +452,10 @@ fn notify_if_needed(app: &AppHandle, msg: &Value) {
 pub fn shutdown(app: &AppHandle) {
     let sidecar = app.state::<Sidecar>();
     sidecar.shutting_down.store(true, Ordering::SeqCst);
+    // Libera o slot de OSD do RTSS antes de matar o serviço (senão o texto fica congelado no jogo).
+    if crate::overlay::release_rtss(app) {
+        std::thread::sleep(Duration::from_millis(400));
+    }
     let child = lock(&sidecar.child).take();
     if let Some(child) = child {
         let _ = child.kill();
@@ -390,6 +493,16 @@ mod tests {
         assert!(notification_for(&sensors).is_none());
         let response = serde_json::json!({"id":1,"result":{}});
         assert!(notification_for(&response).is_none());
+    }
+
+    #[test]
+    fn crashes_em_rajada_viram_uma_notificacao() {
+        let item = |t: &str| (format!("Zeno: {t}"), "resumo".to_string());
+        assert_eq!(crash_batch_notification(&[]), None);
+        assert_eq!(crash_batch_notification(&[item("A")]), Some(item("A")));
+        let (title, body) = crash_batch_notification(&[item("A"), item("B"), item("C"), item("D"), item("E")]).unwrap();
+        assert_eq!(title, "Zeno: 5 novos problemas detectados");
+        assert!(body.starts_with("A · B · C e mais 2."), "{body}");
     }
 
     #[test]

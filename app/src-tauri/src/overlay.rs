@@ -12,13 +12,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::menu::MenuItem;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Runtime, WebviewWindow, Wry};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use crate::sidecar::Sidecar;
 
 pub const LABEL: &str = "overlay";
 pub const EVENT_CONFIG: &str = "overlay://config";
 pub const EVENT_STATE: &str = "overlay://state";
+/// Aviso para a janela principal (ex.: RTSS falhou e o overlay voltou para a janela própria).
+pub const EVENT_NOTICE: &str = "overlay://notice";
 /// Margem (px lógicos) entre o overlay e a borda da área de trabalho.
 const MARGIN: f64 = 16.0;
 
@@ -47,7 +49,9 @@ impl Default for OverlayConfig {
 #[derive(Default)]
 pub struct OverlayState {
     config: Mutex<Option<OverlayConfig>>,
-    registered: Mutex<Option<String>>,
+    /// Atalho registrado, já interpretado: "shift+f10" e "Shift+F10" são o mesmo atalho e não
+    /// podem ser registrados duas vezes.
+    registered: Mutex<Option<Shortcut>>,
     active: AtomicBool,
     rtss_in_use: AtomicBool,
     tray_item: Mutex<Option<MenuItem<Wry>>>,
@@ -79,13 +83,16 @@ pub fn init(app: &AppHandle) {
 }
 
 fn register_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
+    let shortcut: Shortcut = hotkey
+        .parse()
+        .map_err(|e| format!("O atalho \"{hotkey}\" é inválido ({e})."))?;
     let state = app.state::<OverlayState>();
     let mut registered = lock(&state.registered);
-    if registered.as_deref() == Some(hotkey) {
+    if registered.as_ref() == Some(&shortcut) {
         return Ok(());
     }
     let gs = app.global_shortcut();
-    let result = gs.on_shortcut(hotkey, |app, _shortcut, event| {
+    let result = gs.on_shortcut(shortcut, |app, _shortcut, event| {
         if event.state() == ShortcutState::Pressed {
             toggle(app);
         }
@@ -93,13 +100,14 @@ fn register_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
     match result {
         Ok(()) => {
             if let Some(old) = registered.take() {
-                let _ = gs.unregister(old.as_str());
+                let _ = gs.unregister(old);
             }
-            *registered = Some(hotkey.to_string());
+            *registered = Some(shortcut);
             Ok(())
         }
+        // O atalho anterior continua valendo.
         Err(e) => Err(format!(
-            "Não foi possível registrar o atalho \"{hotkey}\": ele é inválido ou já está em uso por outro programa ({e})."
+            "Não foi possível registrar o atalho \"{hotkey}\": ele já está em uso por outro programa ({e})."
         )),
     }
 }
@@ -143,6 +151,41 @@ pub fn set_active(app: &AppHandle, active: bool) {
         let _ = item.set_text(if active { "Ocultar overlay" } else { "Mostrar overlay" });
     }
     let _ = app.emit(EVENT_STATE, json!({ "active": active }));
+}
+
+/// Reaplica o overlay ativo depois que o serviço reiniciou (a captura e o OSD do RTSS se perdem).
+pub fn reapply(app: &AppHandle) {
+    if app.state::<OverlayState>().is_active() {
+        set_active(app, true);
+    }
+}
+
+/// `rtss.setEnabled(true)` falhou (RTSS fechou, não instalado ou sem slot): usa a janela própria.
+pub fn rtss_failed(app: &AppHandle, message: &str) {
+    let state = app.state::<OverlayState>();
+    if !state.rtss_in_use.swap(false, Ordering::SeqCst) || !state.is_active() {
+        return;
+    }
+    if let Some(w) = app.get_webview_window(LABEL) {
+        position_window(&w, &state.config().position);
+        show_without_focus(&w);
+    }
+    let text = if message.is_empty() {
+        "O RTSS não respondeu; o Zeno está usando a própria janela de overlay.".to_string()
+    } else {
+        format!("{message} O Zeno está usando a própria janela de overlay.")
+    };
+    let _ = app.emit_to(crate::MAIN_LABEL, EVENT_NOTICE, json!({ "message": text }));
+}
+
+/// Desliga o OSD do RTSS se estiver em uso (ao sair). Retorna se pediu ao serviço.
+pub fn release_rtss(app: &AppHandle) -> bool {
+    let state = app.state::<OverlayState>();
+    state.rtss_in_use.swap(false, Ordering::SeqCst)
+        && app
+            .state::<Sidecar>()
+            .send_internal("rtss.setEnabled", json!({ "enabled": false }))
+            .is_ok()
 }
 
 /// Posiciona a janela no canto configurado da área de trabalho do monitor principal.

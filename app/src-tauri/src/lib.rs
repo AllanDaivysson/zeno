@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 use overlay::OverlayState;
 use sidecar::{Sidecar, SvcStatus};
 
-const MAIN_LABEL: &str = "main";
+pub const MAIN_LABEL: &str = "main";
 
 /// Mostra e foca a janela principal (bandeja, segunda instância).
 pub fn show_main(app: &AppHandle) {
