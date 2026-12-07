@@ -68,6 +68,12 @@ public sealed partial class DriverService : IDisposable
         {
             await Task.WhenAny(wuTask, Task.Delay(1500, ct)).ConfigureAwait(false);
             if (wuTask.IsCompleted) break;
+            // Encerrando: Task.Delay cancelado completa na hora — sem isto o laço giraria a 100% de CPU até a busca acabar.
+            if (ct.IsCancellationRequested)
+            {
+                _ = wuTask.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                ct.ThrowIfCancellationRequested();
+            }
             double secs = sw.Elapsed.TotalSeconds;
             double pct = 12 + 70 * (1 - Math.Exp(-secs / 35.0));
             Progress("windows_update", pct, $"Consultando o Windows Update... ({secs:0} s)");
@@ -474,6 +480,13 @@ public sealed partial class DriverService : IDisposable
         {
             Log.Warn($"Instalação {id} falhou: {ex}");
             return new DriverInstallResult(id, false, false, InstallErrorMessage(ex.HResult));
+        }
+        catch (Exception ex)
+        {
+            // Ex.: RuntimeBinderException/InvalidCastException de uma propriedade COM inesperada. Sem isto a exceção
+            // derrubava o drivers.install inteiro e os resultados dos itens já instalados se perdiam.
+            Log.Warn($"Instalação {id} falhou: {ex}");
+            return new DriverInstallResult(id, false, false, "Falha inesperada ao instalar esta atualização: " + ex.Message);
         }
     }
 
