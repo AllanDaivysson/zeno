@@ -224,4 +224,68 @@ public class ProtocolTests
         Assert.Equal(200, lines.Length);
         foreach (var l in lines) JsonDocument.Parse(l).Dispose();
     }
+    /// <summary>TextWriter que bloqueia cada escrita até ser liberado (simula o app sem ler o stdout).</summary>
+    private sealed class BlockingWriter : TextWriter
+    {
+        public readonly ManualResetEventSlim Gate = new(false);
+        public readonly StringWriter Inner = new();
+        public override System.Text.Encoding Encoding => System.Text.Encoding.UTF8;
+
+        public override void Write(char value)
+        {
+            Gate.Wait();
+            lock (Inner) Inner.Write(value);
+        }
+
+        public override void Write(string? value)
+        {
+            Gate.Wait();
+            lock (Inner) Inner.Write(value);
+        }
+    }
+
+    [Fact]
+    public void SlowStdoutDoesNotBlockSendersAndKeepsResponses()
+    {
+        var bw = new BlockingWriter();
+        var w = new JsonLineWriter(bw, background: true);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        for (int i = 0; i < JsonLineWriter.MaxQueuedEvents + 100; i++) w.Send(new EventMessage("sensors", new { i }));
+        w.Send(new { id = 1, result = new { ok = true } });
+        Assert.True(sw.ElapsedMilliseconds < 2000, "Send bloqueou com o stdout parado");
+        Assert.True(w.Dropped > 0);
+
+        bw.Gate.Set();
+        w.Flush(TimeSpan.FromSeconds(5));
+        string text;
+        lock (bw.Inner) text = bw.Inner.ToString();
+        var lines = text.TrimEnd('\n').Split('\n');
+        foreach (var l in lines) JsonDocument.Parse(l).Dispose();
+        // A resposta nunca é descartada, e a ordem é preservada.
+        Assert.Contains("\"id\":1", lines[^1]);
+        Assert.Contains("\"i\":0", lines[0]);
+    }
+
+    [Fact]
+    public async Task InternalTimeoutIsNotReportedAsShutdown()
+    {
+        var sink = new MemorySink();
+        var r = new Router(sink);
+        r.Register("timeout", _ => throw new TaskCanceledException("HttpClient.Timeout"));
+        await r.HandleLineAsync("{\"id\":1,\"method\":\"timeout\"}");
+        Assert.Equal("timeout", sink.Single().GetProperty("error").GetProperty("code").GetString());
+
+        using var cts = new CancellationTokenSource();
+        var sink2 = new MemorySink();
+        var r2 = new Router(sink2, cts.Token);
+        r2.Register("wait", async ctx =>
+        {
+            await Task.Delay(Timeout.Infinite, ctx.Cancellation);
+            return null;
+        });
+        var t = r2.HandleLineAsync("{\"id\":2,\"method\":\"wait\"}");
+        cts.Cancel();
+        await t;
+        Assert.Equal("cancelled", sink2.Single().GetProperty("error").GetProperty("code").GetString());
+    }
 }

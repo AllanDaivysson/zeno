@@ -34,7 +34,7 @@ TaskScheduler.UnobservedTaskException += (_, e) =>
 var presentMon = GameCaptureService.ResolvePresentMon(args);
 Log.Info($"Zeno.Service {ServiceHost.Version} iniciando (admin: {Native.IsAdministrator()}, dados: {dataDir}, PresentMon: {presentMon ?? "não encontrado"})");
 
-using var host = new ServiceHost(protocolOut, dataDir, presentMon);
+var host = new ServiceHost(protocolOut, dataDir, presentMon);
 host.Start();
 
 using var stdin = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
@@ -63,4 +63,7 @@ while (true)
 Log.Info("stdin fechado; encerrando.");
 // Dá um instante para respostas curtas em andamento saírem antes de encerrar.
 await Task.WhenAny(Task.WhenAll(pending), Task.Delay(1500)).ConfigureAwait(false);
+host.Dispose();
+// Escreve as últimas mensagens enfileiradas antes de sair.
+protocolOut.Flush(TimeSpan.FromSeconds(1));
 return 0;

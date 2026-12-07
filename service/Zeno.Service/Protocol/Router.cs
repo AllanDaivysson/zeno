@@ -30,27 +30,47 @@ public sealed record ErrorBody(string Code, string Message);
 /// <summary>
 /// Escreve uma mensagem JSON por linha. A escrita é serializada por lock, então sensores, jogos,
 /// drivers e respostas podem emitir de threads diferentes sem intercalar bytes.
+/// No modo em segundo plano (stdout de produção), Send só enfileira: uma thread dedicada escreve no pipe, de modo
+/// que um app lento para ler o stdout não trava o loop de sensores nem os handlers. Se a fila de eventos encher,
+/// eventos novos são descartados (respostas nunca são descartadas).
 /// </summary>
-public sealed class JsonLineWriter : IMessageSink
+public sealed class JsonLineWriter : IMessageSink, IDisposable
 {
+    public const int MaxQueuedEvents = 512;
+
     private readonly TextWriter _writer;
     private readonly object _lock = new();
-    private bool _broken;
+    private readonly Queue<(string Line, bool IsEvent)>? _queue;
+    private readonly Thread? _thread;
+    private int _queuedEvents;
+    private long _dropped;
+    private bool _completed;
+    private volatile bool _broken;
 
-    public JsonLineWriter(TextWriter writer)
+    public JsonLineWriter(TextWriter writer, bool background = false)
     {
         _writer = writer;
+        if (background)
+        {
+            _queue = new Queue<(string, bool)>();
+            _thread = new Thread(WriteLoop) { IsBackground = true, Name = "Zeno.Stdout" };
+            _thread.Start();
+        }
     }
 
     public static JsonLineWriter ForStdout()
     {
         var stream = Console.OpenStandardOutput();
         var w = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = false, NewLine = "\n" };
-        return new JsonLineWriter(w);
+        return new JsonLineWriter(w, background: true);
     }
+
+    /// <summary>Eventos descartados porque o app não estava lendo o stdout.</summary>
+    public long Dropped => Interlocked.Read(ref _dropped);
 
     public void Send(object message)
     {
+        if (_broken) return;
         string line;
         try
         {
@@ -62,23 +82,91 @@ public sealed class JsonLineWriter : IMessageSink
             return;
         }
 
+        if (_queue == null)
+        {
+            lock (_lock) WriteLine(line);
+            return;
+        }
+
+        bool isEvent = message is EventMessage;
         lock (_lock)
         {
-            if (_broken) return;
-            try
+            if (_completed) return;
+            if (isEvent)
             {
-                _writer.Write(line);
-                _writer.Write('\n');
-                _writer.Flush();
+                if (_queuedEvents >= MaxQueuedEvents)
+                {
+                    if (Interlocked.Increment(ref _dropped) % 100 == 1)
+                        Log.Warn($"stdout lento: {Dropped} evento(s) descartado(s).");
+                    return;
+                }
+                _queuedEvents++;
             }
-            catch (IOException ex)
+            _queue.Enqueue((line, isEvent));
+            Monitor.Pulse(_lock);
+        }
+    }
+
+    private void WriteLoop()
+    {
+        while (true)
+        {
+            (string Line, bool IsEvent) item;
+            lock (_lock)
             {
-                // O app fechou o pipe; não há para onde escrever.
-                _broken = true;
-                Log.Warn("stdout indisponível: " + ex.Message);
+                while (_queue!.Count == 0)
+                {
+                    if (_completed) return;
+                    Monitor.Wait(_lock);
+                }
+                item = _queue.Dequeue();
+                if (item.IsEvent) _queuedEvents--;
+            }
+            // Fora do lock: um pipe cheio bloqueia só esta thread.
+            WriteLine(item.Line);
+            if (_broken)
+            {
+                lock (_lock)
+                {
+                    _queue!.Clear();
+                    _queuedEvents = 0;
+                    _completed = true;
+                }
+                return;
             }
         }
     }
+
+    private void WriteLine(string line)
+    {
+        if (_broken) return;
+        try
+        {
+            _writer.Write(line);
+            _writer.Write('\n');
+            _writer.Flush();
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            // O app fechou o pipe; não há para onde escrever.
+            _broken = true;
+            Log.Warn("stdout indisponível: " + ex.Message);
+        }
+    }
+
+    /// <summary>Escreve o que estiver na fila (até <paramref name="timeout"/>) e encerra a thread de escrita.</summary>
+    public void Flush(TimeSpan timeout)
+    {
+        if (_thread == null) return;
+        lock (_lock)
+        {
+            _completed = true;
+            Monitor.PulseAll(_lock);
+        }
+        _thread.Join(timeout);
+    }
+
+    public void Dispose() => Flush(TimeSpan.FromSeconds(2));
 }
 
 /// <summary>Contexto passado a cada handler.</summary>
@@ -206,9 +294,15 @@ public sealed class Router
                 Log.Warn($"{method}: {ex.Code}: {ex.Message}");
                 SendError(id, ex.Code, ex.Message);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
             {
                 SendError(id, "cancelled", "Operação cancelada porque o serviço está sendo encerrado.");
+            }
+            catch (OperationCanceledException ex)
+            {
+                // Tempo limite interno (ex.: HttpClient), não encerramento do serviço.
+                Log.Warn($"{method}: operação expirou: {ex.Message}");
+                SendError(id, "timeout", "A operação demorou demais e foi interrompida. Tente novamente.");
             }
             catch (Exception ex)
             {
