@@ -9,3 +9,4 @@ app/src-tauri/gen/
 app/src-tauri/binaries/
 app/src-tauri/resources/PresentMon.exe
 service/tools/
+release/
