@@ -148,6 +148,8 @@ export interface Settings {
   autostart: boolean;
   theme: Theme;
   aiKeySet: boolean;
+  /** v2: a IA pode executar ações seguras sem pedir aprovação (padrão true). */
+  aiAutoSafeActions: boolean;
 }
 
 export type HistoryMetric = 'cpuTemp' | 'gpuTemp' | 'cpuLoad' | 'gpuLoad' | 'ramLoad';
@@ -175,6 +177,214 @@ export interface RtssStatus {
   path?: string;
 }
 
+// ---------------------------------------------------------------------------------------------
+// v2 (SPEC-v2.md)
+// ---------------------------------------------------------------------------------------------
+
+export type GpuVendor = 'nvidia' | 'amd' | 'intel' | 'other';
+
+export interface GpuDriverVersion {
+  id: string;
+  /** versão "do fabricante" quando possível (ex. Adrenalin 25.11.1 / NVIDIA 581.57) */
+  version: string;
+  wddmVersion: string | null;
+  releaseDate: string | null;
+  source: 'local' | 'vendor';
+  /** true = o Zeno instala sozinho; false = abre a página oficial */
+  installable: boolean;
+  url: string | null;
+  notes: string;
+}
+
+export interface GpuVersions {
+  gpu: { name: string; vendor: GpuVendor; installedVersion: string };
+  versions: GpuDriverVersion[];
+  /** pt-BR: a fonte online falhou (só as versões locais foram listadas) */
+  vendorError?: string | null;
+}
+
+export interface GpuInstallResult {
+  ok: boolean;
+  rebootRequired: boolean;
+  message: string;
+}
+
+export interface DduStatus {
+  downloaded: boolean;
+  version: string | null;
+  path: string | null;
+}
+
+export type DduAfterwards = 'none' | 'installLatest' | 'installVersion';
+
+export interface DduRunParams {
+  vendor: 'amd' | 'nvidia' | 'intel';
+  afterwards: DduAfterwards;
+  versionId?: string;
+  createRestorePoint: boolean;
+  restartNow?: boolean;
+}
+
+export type FixStatus = 'running' | 'waiting_approval' | 'waiting_manual' | 'done' | 'failed' | 'cancelled';
+export type FixStepState = 'pending_approval' | 'running' | 'ok' | 'failed' | 'rejected' | 'waiting_user' | 'done' | 'cant' | 'skipped';
+
+export interface FixStep {
+  actionId: string;
+  time: ISO;
+  kind: 'thought' | 'action' | 'manual' | 'result';
+  tool?: string;
+  title: string;
+  detail?: string;
+  risk?: 'safe' | 'risky';
+  state: FixStepState;
+  output?: string;
+}
+
+export interface FixRun {
+  runId: string;
+  crashId: string;
+  status: FixStatus;
+  startedAt: ISO;
+  endedAt: ISO | null;
+  /** markdown final pt-BR */
+  summary: string | null;
+  steps: FixStep[];
+}
+
+export type ManualResult = 'done' | 'cant' | 'skipped';
+
+export interface DiskHealth {
+  model: string;
+  type: string;
+  healthStatus: 'Healthy' | 'Warning' | 'Unhealthy' | string | null;
+  tempC: number | null;
+  wearPct: number | null;
+  powerOnHours: number | null;
+  readErrors: number | null;
+  writeErrors: number | null;
+  mediaErrors: number | null;
+  unsafeShutdowns: number | null;
+  availableSparePct: number | null;
+  source: string | null;
+  assessment: string;
+  sizeGb?: number | null;
+}
+
+export interface MemtestResults {
+  lastRun: ISO | null;
+  passed: boolean | null;
+  message: string;
+}
+
+export type GameModeItemId = 'ultimatePowerPlan' | 'windowsGameMode' | 'hags' | 'closeBackgroundApps' | 'clearShaderCache' | 'disableXboxGameBarCapture';
+
+export interface BackgroundApp {
+  /** nome do processo, ex. "chrome.exe" (usado em `closeApps`) */
+  process: string;
+  name: string;
+  memoryMb: number | null;
+  count?: number | null;
+}
+
+export interface GameModeItem {
+  id: GameModeItemId | string;
+  title?: string;
+  description?: string;
+  /** já aplicado/ligado no momento */
+  active: boolean;
+  supported: boolean;
+  unsupportedReason?: string | null;
+  requiresRestart: boolean;
+  /** false para itens sem desfazer (apps fechados, cache limpo) */
+  undoable?: boolean;
+  /** texto pt-BR do estado atual, ex. "Plano atual: Equilibrado" */
+  state?: string | null;
+  /** só em closeBackgroundApps */
+  apps?: BackgroundApp[];
+}
+
+export interface GameModeStatus {
+  active: boolean;
+  items: GameModeItem[];
+}
+
+export interface GameModeResult {
+  results?: { id: string; ok: boolean; message: string }[];
+  rebootRequired?: boolean;
+}
+
+export type StartupLocation = 'HKCU Run' | 'HKLM Run' | 'HKLM Run (32-bit)' | 'Pasta Inicializar' | 'Pasta Inicializar (todos)' | 'Tarefa agendada';
+
+export interface StartupItem {
+  id: string;
+  name: string;
+  publisher: string | null;
+  command: string;
+  location: StartupLocation | string;
+  enabled: boolean;
+  impact: 'alto' | 'médio' | 'baixo' | null;
+  impactSource: string | null;
+  signed: boolean | null;
+}
+
+export interface PingResult {
+  target: string;
+  name: string;
+  method: 'icmp' | 'tcp' | string;
+  avgMs: number | null;
+  minMs?: number | null;
+  maxMs?: number | null;
+  jitterMs: number | null;
+  lossPct: number | null;
+  samples?: number | null;
+  error?: string | null;
+}
+
+export type DnsProvider = 'cloudflare' | 'google' | 'quad9';
+
+export interface DnsBenchmarkEntry {
+  provider: 'current' | DnsProvider;
+  name: string;
+  servers: string[];
+  avgMs: number | null;
+  failures?: number | null;
+}
+
+export interface DnsCurrent {
+  adapter: string | null;
+  servers: string[];
+  /** provedor reconhecido, "dhcp" (automático) ou "custom" */
+  provider: DnsProvider | 'dhcp' | 'custom' | null;
+}
+
+export interface DnsBenchmark {
+  current: DnsCurrent | null;
+  results: DnsBenchmarkEntry[];
+}
+
+export interface NetProgress {
+  percent: number;
+  message: string;
+}
+
+export interface ActionRecord {
+  id: string;
+  time: ISO;
+  origin: 'user' | 'ai';
+  action: string;
+  /** pt-BR, quando o serviço manda um título legível */
+  title?: string | null;
+  params?: unknown;
+  result?: string | null;
+  undoable: boolean;
+  undone?: boolean;
+}
+
+export interface OkMessage {
+  ok: boolean;
+  message?: string | null;
+}
+
 /** Mapa método -> parâmetros e resultado. */
 export interface Methods {
   'system.info': { params: undefined; result: SystemInfo };
@@ -195,6 +405,33 @@ export interface Methods {
   'settings.get': { params: undefined; result: Settings };
   'settings.set': { params: Partial<Settings> & { aiKey?: string }; result: Settings };
   'app.ping': { params: undefined; result: { version: string } };
+  // v2
+  'gpu.versions': { params: undefined; result: GpuVersions };
+  'gpu.installVersion': { params: { id: string; createRestorePoint: boolean }; result: GpuInstallResult };
+  'gpu.ddu.status': { params: undefined; result: DduStatus };
+  'gpu.ddu.prepare': { params: undefined; result: DduStatus };
+  'gpu.ddu.run': { params: DduRunParams; result: OkMessage };
+  'system.restart': { params: { delaySec: number }; result: OkMessage };
+  'fix.start': { params: { crashId: string }; result: { runId: string } };
+  'fix.approve': { params: { runId: string; actionId: string; approved: boolean }; result: unknown };
+  'fix.manualDone': { params: { runId: string; actionId: string; result: ManualResult; note?: string }; result: unknown };
+  'fix.cancel': { params: { runId: string }; result: unknown };
+  'fix.get': { params: { runId: string }; result: FixRun };
+  /** SPEC: `FixRun[]`; também aceita `{ runs: FixRun[] }` (ver `listOf`). */
+  'fix.list': { params: { crashId?: string }; result: FixRun[] | { runs: FixRun[] } };
+  'health.disks': { params: undefined; result: DiskHealth[] | { disks: DiskHealth[] } };
+  'health.memtest.schedule': { params: { restartNow?: boolean }; result: OkMessage };
+  'health.memtest.results': { params: undefined; result: MemtestResults };
+  'gamemode.status': { params: undefined; result: GameModeStatus };
+  'gamemode.apply': { params: { items: string[]; closeApps?: string[] }; result: GameModeResult };
+  'gamemode.revert': { params: undefined; result: GameModeResult };
+  'startup.list': { params: undefined; result: StartupItem[] | { items: StartupItem[] } };
+  'startup.setEnabled': { params: { id: string; enabled: boolean }; result: unknown };
+  'net.ping': { params: { targets?: string[] }; result: PingResult[] | { results: PingResult[] } };
+  'net.dns.benchmark': { params: undefined; result: DnsBenchmark };
+  'net.dns.set': { params: { provider: DnsProvider | 'auto' }; result: OkMessage };
+  'actions.list': { params: undefined; result: ActionRecord[] | { actions: ActionRecord[] } };
+  'actions.undo': { params: { id: string }; result: OkMessage };
 }
 export type Method = keyof Methods;
 
@@ -206,6 +443,10 @@ export interface Events {
   'crash.new': CrashEvent;
   'drivers.progress': DriversProgress;
   log: { level: string; message: string };
+  // v2
+  'fix.update': FixRun;
+  'gpu.ddu.done': { ok: boolean; message: string };
+  'net.progress': NetProgress;
 }
 export type EventName = keyof Events;
 

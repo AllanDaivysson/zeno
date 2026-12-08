@@ -1,5 +1,6 @@
 import { AlertTriangle, CheckCircle2, Cpu, Download, HardDrive, MonitorCog, Network, Package, ScanSearch, Speaker, XCircle } from 'lucide-react';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { GpuCard } from '../components/GpuCard';
 import { Badge, Btn, Card, Empty, ErrorBox, LOOKS, PIcon, Pill, UHead, Waiting } from '../components/ui';
 import { ServiceError, errorMessage } from '../lib/client';
 import * as f from '../lib/format';
@@ -256,6 +257,8 @@ export function Drivers() {
           </Pill>
         </div>
       </div>
+
+      <GpuCard />
 
       {scanning ? (
         <Card style={{ marginBottom: 16 }}>

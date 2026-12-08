@@ -1,10 +1,13 @@
-import { Bell, Info, KeyRound, Monitor, Palette, Power } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { Bell, History, Info, KeyRound, Monitor, Palette, Power, Undo2, User, Bot } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { useConfirm } from '../components/Modal';
 import { OverlaySettings } from '../components/OverlaySettings';
-import { Badge, Btn, Card, ErrorBox, LOOKS, Loading, PIcon, Segmented, Switch, UHead, Waiting } from '../components/ui';
+import { AsyncView, Badge, Btn, Card, Empty, ErrorBox, LOOKS, Loading, PIcon, Segmented, Switch, UHead, Waiting } from '../components/ui';
+import * as f from '../lib/format';
+import { actionLabel, listOf, sortActions } from '../lib/v2';
 import { errorMessage } from '../lib/client';
 import { useApp, useServiceData } from '../state';
-import type { Settings, Theme } from '../types';
+import type { ActionRecord, Settings, Theme } from '../types';
 
 const LIMIT_MIN = 50;
 const LIMIT_MAX = 105;
@@ -187,6 +190,88 @@ function AiKey({ s }: { s: Settings }) {
           </Btn>
         ) : null}
       </form>
+      <div className="setting mt" style={{ borderTop: '1px dashed var(--divider)', paddingTop: 12 }}>
+        <div className="setting-text">
+          <div className="setting-title">Permitir que a IA execute ações seguras sozinha</div>
+          <div className="help">
+            Vale para “Corrigir com IA” em Crashes: verificar arquivos do sistema, verificar o disco, limpar temporários e trocar o plano de energia rodam sem perguntar. Desligado, toda ação pede a sua aprovação. Ações arriscadas sempre pedem.
+          </div>
+        </div>
+        <Switch label="Permitir que a IA execute ações seguras sozinha" checked={s.aiAutoSafeActions ?? true} disabled={busy} onChange={(aiAutoSafeActions) => void save({ aiAutoSafeActions }, aiAutoSafeActions ? 'A IA pode executar ações seguras sozinha.' : 'A IA vai pedir aprovação para toda ação.')} />
+      </div>
+    </Card>
+  );
+}
+
+function ActionsHistory() {
+  const { client, toast } = useApp();
+  const list = useServiceData((c) => c.request('actions.list').then((r) => listOf<ActionRecord>(r, 'actions')), []);
+  const rows = useMemo(() => (list.data ? sortActions(list.data).slice(0, 50) : undefined), [list.data]);
+  const { ask, dialog } = useConfirm();
+  const undo = (a: ActionRecord): void =>
+    ask({
+      title: `Desfazer “${actionLabel(a)}”?`,
+      confirmLabel: 'Desfazer',
+      body: (
+        <>
+          <p>O Zeno restaura o estado que foi guardado antes desta ação ({f.dateTime(a.time)}).</p>
+          <p className="help">Se algo foi mudado depois por outro programa, o valor guardado substitui o atual. Algumas ações só terminam de voltar depois de reiniciar.</p>
+        </>
+      ),
+      footnote: null,
+      onConfirm: async () => {
+        const r = await client.request('actions.undo', { id: a.id });
+        if (!r.ok) throw new Error(r.message || 'Não foi possível desfazer.');
+        toast(r.message || 'Ação desfeita.');
+        list.reload();
+      }
+    });
+  return (
+    <Card>
+      <div className="card-head">
+        <UHead icon={<PIcon icon={<History />} look={LOOKS.disk} />} title="Histórico de ações" sub="Tudo o que o Zeno mudou no PC, por você ou pela IA" />
+        <Btn small onClick={list.reload} busy={list.loading}>
+          Atualizar
+        </Btn>
+      </div>
+      <AsyncView state={{ ...list, data: rows }} loadingText="Carregando o histórico…">
+        {(items) =>
+          items.length === 0 ? (
+            <Empty icon={<History />} title="Nenhuma ação registrada">
+              Quando o Zeno mudar algo no PC (Modo Jogo, DNS, drivers, correções da IA), aparece aqui com a opção de desfazer.
+            </Empty>
+          ) : (
+            <div className="action-list">
+              {items.map((a) => (
+                <div className="action-row" key={a.id}>
+                  <span className="action-origin" title={a.origin === 'ai' ? 'Feito pela IA' : 'Feito por você'} aria-label={a.origin === 'ai' ? 'Feito pela IA' : 'Feito por você'} role="img">
+                    {a.origin === 'ai' ? <Bot size={15} /> : <User size={15} />}
+                  </span>
+                  <div className="grow">
+                    <div className="cell-title">{actionLabel(a)}</div>
+                    <div className="cell-sub">
+                      {f.dateTime(a.time)} · {a.origin === 'ai' ? 'IA' : 'Você'}
+                      {a.result ? ` · ${a.result}` : ''}
+                    </div>
+                  </div>
+                  {a.undone ? (
+                    <Badge level="neutral">Desfeita</Badge>
+                  ) : a.undoable ? (
+                    <Btn small onClick={() => undo(a)}>
+                      <Undo2 size={13} /> Desfazer
+                    </Btn>
+                  ) : (
+                    <span className="sub" title="Esta ação não guarda um estado anterior (ex.: apps fechados, cache limpo)">
+                      Sem desfazer
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )
+        }
+      </AsyncView>
+      {dialog}
     </Card>
   );
 }
@@ -241,6 +326,7 @@ export function SettingsView() {
             <Appearance s={settings} />
             <Alerts s={settings} />
             <SystemCard s={settings} />
+            <ActionsHistory />
           </div>
           <div className="stack">
             <AiKey s={settings} />

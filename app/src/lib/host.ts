@@ -23,6 +23,8 @@ export interface Host {
   setAutostart(enabled: boolean): Promise<boolean>;
   getAutostart(): Promise<boolean>;
   appVersion(): Promise<string>;
+  /** Abre um link https no navegador padrão (fora do processo elevado). */
+  openUrl(url: string): Promise<void>;
 }
 
 function errorText(e: unknown): string {
@@ -54,6 +56,7 @@ export const tauriHost: Host = {
   onOverlayNotice: (cb) => listen<{ message: string }>('overlay://notice', (e) => cb(e.payload.message)),
   setAutostart: (enabled) => call('set_autostart', { enabled }),
   getAutostart: () => call('get_autostart'),
+  openUrl: (url) => call('open_url', { url }),
   appVersion: async () => {
     const { getVersion } = await import('@tauri-apps/api/app');
     return getVersion();

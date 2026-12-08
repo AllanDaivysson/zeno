@@ -7,11 +7,13 @@ import { Crashes } from './views/Crashes';
 import { Dashboard } from './views/Dashboard';
 import { Drivers } from './views/Drivers';
 import { Games } from './views/Games';
+import { Optimize } from './views/Optimize';
 import { SettingsView } from './views/Settings';
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'painel', label: 'Painel' },
   { id: 'jogos', label: 'Jogos' },
+  { id: 'otimizar', label: 'Otimizar' },
   { id: 'crashes', label: 'Crashes' },
   { id: 'drivers', label: 'Drivers' },
   { id: 'ajustes', label: 'Ajustes' }
@@ -71,7 +73,7 @@ function Foot() {
 }
 
 export function App() {
-  const { tab, setTab, unseenCrashes, toasts, status } = useApp();
+  const { tab, setTab, unseenCrashes, fixNeedsUser, toasts, status } = useApp();
 
   const mainRef = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -95,7 +97,11 @@ export function App() {
           {TABS.map((t) => (
             <button key={t.id} className={`nav${tab === t.id ? ' active' : ''}`} aria-current={tab === t.id ? 'page' : undefined} onClick={() => setTab(t.id)}>
               {t.label}
-              {t.id === 'crashes' && unseenCrashes > 0 && tab !== 'crashes' ? <span className="dot" title={`${unseenCrashes} novo(s)`} /> : null}
+              {t.id === 'crashes' && fixNeedsUser ? (
+                <span className="dot warn" title="A correção por IA está esperando você" role="img" aria-label="A correção por IA está esperando você" />
+              ) : t.id === 'crashes' && unseenCrashes > 0 && tab !== 'crashes' ? (
+                <span className="dot" title={`${unseenCrashes} novo(s)`} role="img" aria-label={`${unseenCrashes} crash(es) novo(s)`} />
+              ) : null}
             </button>
           ))}
         </nav>
@@ -110,6 +116,7 @@ export function App() {
       <main ref={mainRef}>
         {tab === 'painel' && <Dashboard />}
         {tab === 'jogos' && <Games />}
+        {tab === 'otimizar' && <Optimize />}
         {tab === 'crashes' && <Crashes />}
         {tab === 'drivers' && <Drivers />}
         {tab === 'ajustes' && <SettingsView />}

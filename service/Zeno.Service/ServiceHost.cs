@@ -3,6 +3,10 @@ using System.Text.Json;
 using Zeno.Service.Crashes;
 using Zeno.Service.Data;
 using Zeno.Service.Drivers;
+using Zeno.Service.Fix;
+using Zeno.Service.Gpu;
+using Zeno.Service.Health;
+using Zeno.Service.Optimize;
 using Zeno.Service.Games;
 using Zeno.Service.Hardware;
 using Zeno.Service.Protocol;
@@ -25,6 +29,13 @@ public sealed class ServiceHost : IDisposable
     private readonly DriverService _drivers;
     private readonly GameCaptureService _games;
     private readonly RtssOsd _rtss;
+    private readonly ActionLog _actions;
+    private readonly GpuDriverService _gpu;
+    private readonly HealthService _health;
+    private readonly GameModeService _gameMode;
+    private readonly StartupService _startup;
+    private readonly NetService _net;
+    private readonly FixService _fix;
 
     public Router Router { get; }
 
@@ -43,6 +54,15 @@ public sealed class ServiceHost : IDisposable
         _drivers = new DriverService(sink);
         _games = new GameCaptureService(sink, _sensors, _db, presentMonPath);
         _rtss = new RtssOsd(_settings, _sensors, _games);
+        var dbPath = Path.Combine(dataDir, "zeno.db");
+        _actions = new ActionLog(dbPath, dataDir);
+        _gpu = new GpuDriverService(sink, _actions, dataDir);
+        _health = new HealthService(_actions);
+        _gameMode = new GameModeService(_db, _actions);
+        _startup = new StartupService(_actions);
+        _net = new NetService(sink, _db, _actions);
+        var tools = new FixTools(_crashes, _sys, _db, _health, _gpu, _startup, _actions);
+        _fix = new FixService(sink, _settings, _crashes, _sys, tools, _health, dbPath, _shutdown.Token);
         Router = new Router(sink, _shutdown.Token);
         Register();
     }
@@ -53,6 +73,26 @@ public sealed class ServiceHost : IDisposable
         _crashes.Start();
         // Aquece o cache de informações do sistema (WMI é lento na primeira consulta).
         _ = _sys.GetAsync();
+        // v2: conclui a limpeza com DDU do último boot e retoma correções com IA interrompidas.
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _gpu.ResumeAfterBootAsync(_shutdown.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Log.Error("Retomada do DDU", ex);
+            }
+            try
+            {
+                _fix.ResumeAll();
+            }
+            catch (Exception ex)
+            {
+                Log.Error("Retomada das correções com IA", ex);
+            }
+        });
     }
 
     private void Register()
@@ -143,6 +183,78 @@ public sealed class ServiceHost : IDisposable
 
         r.Register("settings.get", _ => _settings.Get());
         r.Register("settings.set", ctx => _settings.Apply(ctx.RequireObject()));
+
+        // ------------------------------------------------------------------ v2
+
+        r.Register("gpu.versions", async ctx => await _gpu.VersionsAsync(ctx.Cancellation).ConfigureAwait(false));
+        r.Register("gpu.installVersion", async ctx =>
+        {
+            var id = ctx.GetString("id") ?? throw new ServiceException("invalid_params", "Informe o id da versão.");
+            return await _gpu.InstallVersionAsync(id, ctx.GetBool("createRestorePoint") ?? true, "user", ctx.Cancellation).ConfigureAwait(false);
+        });
+        r.Register("gpu.ddu.status", _ => _gpu.DduStatus());
+        r.Register("gpu.ddu.prepare", async ctx => await _gpu.DduPrepareAsync(ctx.Cancellation).ConfigureAwait(false));
+        r.Register("gpu.ddu.run", async ctx =>
+        {
+            var vendor = ctx.GetString("vendor") ?? throw new ServiceException("invalid_params", "Informe o fabricante (amd, nvidia ou intel).");
+            return await _gpu.DduRunAsync(vendor, ctx.GetString("afterwards") ?? "none", ctx.GetString("versionId"),
+                ctx.GetBool("createRestorePoint") ?? true, ctx.GetBool("restartNow") ?? false, "user", ctx.Cancellation).ConfigureAwait(false);
+        });
+        r.Register("system.restart", async ctx =>
+        {
+            var delay = ctx.GetInt("delaySec") ?? 10;
+            var id = _actions.Begin("user", "system.restart", "Reiniciar o PC", new { delaySec = delay }, null);
+            var res = await GpuDriverService.RestartAsync(delay, ctx.Cancellation).ConfigureAwait(false);
+            _actions.Complete(id, $"Reinício em {delay} s.");
+            return res;
+        });
+
+        r.Register("fix.start", async ctx =>
+            await _fix.StartAsync(ctx.GetString("crashId") ?? throw new ServiceException("invalid_params", "Informe o crashId."), ctx.Cancellation).ConfigureAwait(false));
+        r.Register("fix.approve", ctx => _fix.Approve(Req(ctx, "runId"), Req(ctx, "actionId"),
+            ctx.GetBool("approved") ?? throw new ServiceException("invalid_params", "Informe approved (true/false).")));
+        r.Register("fix.manualDone", ctx => _fix.ManualDone(Req(ctx, "runId"), Req(ctx, "actionId"), Req(ctx, "result"), ctx.GetString("note")));
+        r.Register("fix.cancel", ctx => _fix.Cancel(Req(ctx, "runId")));
+        r.Register("fix.get", ctx => _fix.Get(Req(ctx, "runId")));
+        r.Register("fix.list", ctx => _fix.List(ctx.GetString("crashId")));
+
+        r.Register("health.disks", async ctx => await Task.Run(_health.Disks, ctx.Cancellation).ConfigureAwait(false));
+        r.Register("health.memtest.schedule", async ctx =>
+            await _health.ScheduleMemtestAsync(ctx.GetBool("restartNow") ?? false, "user", ctx.Cancellation).ConfigureAwait(false));
+        r.Register("health.memtest.results", _ => _health.MemtestResults());
+
+        r.Register("gamemode.status", async ctx => await Task.Run(_gameMode.Status, ctx.Cancellation).ConfigureAwait(false));
+        r.Register("gamemode.apply", async ctx =>
+        {
+            var items = StringList(ctx, "items") ?? throw new ServiceException("invalid_params", "Informe items (lista).");
+            var close = StringList(ctx, "closeApps") ?? new List<string>();
+            return await Task.Run(() => _gameMode.Apply(items, close, "user"), ctx.Cancellation).ConfigureAwait(false);
+        });
+        r.Register("gamemode.revert", async ctx => await Task.Run(() => _gameMode.Revert("user"), ctx.Cancellation).ConfigureAwait(false));
+
+        r.Register("startup.list", async ctx => await Task.Run(_startup.List, ctx.Cancellation).ConfigureAwait(false));
+        r.Register("startup.setEnabled", async ctx =>
+        {
+            var id = Req(ctx, "id");
+            var en = ctx.GetBool("enabled") ?? throw new ServiceException("invalid_params", "Informe enabled (true/false).");
+            return await Task.Run(() => _startup.SetEnabled(id, en, "user"), ctx.Cancellation).ConfigureAwait(false);
+        });
+
+        r.Register("net.ping", async ctx => await _net.PingAsync(StringList(ctx, "targets"), ctx.Cancellation).ConfigureAwait(false));
+        r.Register("net.dns.benchmark", async ctx => await _net.BenchmarkAsync(ctx.Cancellation).ConfigureAwait(false));
+        r.Register("net.dns.set", async ctx => await _net.SetDnsAsync(Req(ctx, "provider"), "user", ctx.Cancellation).ConfigureAwait(false));
+
+        r.Register("actions.list", _ => _actions.List());
+        r.Register("actions.undo", async ctx => await _actions.UndoAsync(Req(ctx, "id"), "user", ctx.Cancellation).ConfigureAwait(false));
+    }
+
+    private static string Req(RequestContext ctx, string name) =>
+        ctx.GetString(name) is { Length: > 0 } v ? v : throw new ServiceException("invalid_params", $"Informe {name}.");
+
+    private static List<string>? StringList(RequestContext ctx, string name)
+    {
+        if (ctx.Params is not { ValueKind: JsonValueKind.Object } p || !p.TryGetProperty(name, out var el) || el.ValueKind != JsonValueKind.Array) return null;
+        return el.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString()!).Distinct().ToList();
     }
 
     /// <summary>Encerramento limpo: para captura, libera o slot do RTSS, fecha sensores e watchers.</summary>

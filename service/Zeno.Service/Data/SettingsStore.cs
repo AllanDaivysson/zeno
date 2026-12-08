@@ -28,6 +28,9 @@ public sealed class Settings
     public bool Autostart { get; set; }
     public string Theme { get; set; } = "system";
 
+    /// <summary>v2: a IA pode executar ações seguras sem pedir aprovação.</summary>
+    public bool AiAutoSafeActions { get; set; } = true;
+
     /// <summary>Somente leitura para o app: indica se há chave da API salva. A chave nunca sai do serviço.</summary>
     public bool AiKeySet { get; set; }
 
@@ -123,6 +126,7 @@ public sealed class SettingsStore
             }
             if (TryBool(patch, "historyEnabled", out var h)) s.HistoryEnabled = h;
             if (TryBool(patch, "autostart", out var au)) s.Autostart = au;
+            if (TryBool(patch, "aiAutoSafeActions", out var aas)) s.AiAutoSafeActions = aas;
             if (patch.TryGetProperty("theme", out var th))
             {
                 var t = th.ValueKind == JsonValueKind.String ? th.GetString() : null;

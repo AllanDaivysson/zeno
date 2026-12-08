@@ -1,10 +1,11 @@
 // Estado global do app: conexão com o serviço, settings, streams ao vivo e navegação.
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
 import { ServiceClient, ServiceError, errorMessage } from './lib/client';
+import { fixRunsReducer, needsUser, type FixRunsState } from './lib/fix';
 import type { Host } from './lib/host';
-import type { CrashEvent, DriverDevice, DriversProgress, DriverInstallResult, GameFrame, RtssStatus, SensorFrame, Settings, SvcStatus } from './types';
+import type { CrashEvent, DriverDevice, DriversProgress, DriverInstallResult, FixRun, GameFrame, RtssStatus, SensorFrame, Settings, SvcStatus } from './types';
 
-export type Tab = 'painel' | 'jogos' | 'crashes' | 'drivers' | 'ajustes';
+export type Tab = 'painel' | 'jogos' | 'otimizar' | 'crashes' | 'drivers' | 'ajustes';
 export const LIVE_WINDOW = 60;
 
 export interface Toast {
@@ -50,6 +51,11 @@ interface AppState {
   scanDrivers: () => Promise<DriversScan | null>;
   toasts: Toast[];
   toast: (text: string, error?: boolean) => void;
+  /** Execuções de "Corrigir com IA" conhecidas (por runId), atualizadas por `fix.update`. */
+  fixRuns: FixRunsState;
+  upsertFixRuns: (runs: FixRun[]) => void;
+  /** Alguma execução esperando aprovação/ação manual. */
+  fixNeedsUser: boolean;
 }
 
 /**
@@ -116,6 +122,7 @@ export function AppProvider({ host, client, children }: { host: Host; client: Se
   const [driversError, setDriversError] = useState<string | null>(null);
   const scanningRef = useRef(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const [fixRuns, dispatchFix] = useReducer(fixRunsReducer, {});
   const toastId = useRef(0);
   const running = status.state === 'running';
 
@@ -162,11 +169,16 @@ export function AppProvider({ host, client, children }: { host: Host; client: Se
       toast(l.message, true);
       if (/presentmon|captura/i.test(l.message)) setCapturing(false);
     });
+    const offFix = client.subscribe('fix.update', (run) => dispatchFix({ type: 'upsert', run }));
+    // Volta do Modo Seguro depois da limpeza com DDU (a notificação do Windows vem do Rust).
+    const offDdu = client.subscribe('gpu.ddu.done', (d) => toast(d.message || (d.ok ? 'Limpeza do driver de vídeo concluída.' : 'A limpeza do driver de vídeo falhou.'), !d.ok));
     return () => {
       offSensors();
       offGame();
       offCrash();
       offLog();
+      offFix();
+      offDdu();
     };
   }, [client, toast, setCapturing]);
 
@@ -291,6 +303,9 @@ export function AppProvider({ host, client, children }: { host: Host; client: Se
     }
   }, [client]);
 
+  const upsertFixRuns = useCallback((runs: FixRun[]) => dispatchFix({ type: 'many', runs }), []);
+  const fixNeedsUser = useMemo(() => Object.values(fixRuns).some(needsUser), [fixRuns]);
+
   const saveSettings = useCallback(
     async (patch: Partial<Settings> & { aiKey?: string }) => {
       const s = await client.request('settings.set', patch);
@@ -328,9 +343,12 @@ export function AppProvider({ host, client, children }: { host: Host; client: Se
       driversError,
       scanDrivers,
       toasts,
-      toast
+      toast,
+      fixRuns,
+      upsertFixRuns,
+      fixNeedsUser
     }),
-    [host, client, status, running, settings, settingsError, saveSettings, capturing, setCapturing, overlayActive, hotkeyError, rtss, tab, newCrashes, unseenCrashes, driversScan, driversScanning, driversProgress, driversError, scanDrivers, toasts, toast]
+    [host, client, status, running, settings, settingsError, saveSettings, capturing, setCapturing, overlayActive, hotkeyError, rtss, tab, newCrashes, unseenCrashes, driversScan, driversScanning, driversProgress, driversError, scanDrivers, toasts, toast, fixRuns, upsertFixRuns, fixNeedsUser]
   );
 
   const live = useMemo<LiveState>(

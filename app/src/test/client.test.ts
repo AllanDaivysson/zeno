@@ -33,7 +33,8 @@ function fakeHost(initial: SvcStatus = { state: 'running', attempt: 0, message: 
     onOverlayNotice: async () => () => undefined,
     setAutostart: async (v) => v,
     getAutostart: async () => false,
-    appVersion: async () => '0.0.0'
+    appVersion: async () => '0.0.0',
+    openUrl: async () => undefined
   };
   return {
     host,

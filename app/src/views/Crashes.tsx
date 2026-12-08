@@ -1,5 +1,6 @@
 import { ChevronDown, ChevronRight, KeyRound, RotateCw, ShieldCheck, Sparkles } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { AiFix } from '../components/FixPanel';
 import { Markdown } from '../components/Markdown';
 import { AsyncView, Badge, Btn, Card, ErrorBox, Loading, Pill } from '../components/ui';
 import { ServiceError, errorMessage } from '../lib/client';
@@ -169,6 +170,10 @@ function Detail({ crash }: { crash: CrashEvent }) {
 
       <section>
         <AiExplain crash={crash} />
+      </section>
+
+      <section>
+        <AiFix crash={crash} />
       </section>
 
       <section>

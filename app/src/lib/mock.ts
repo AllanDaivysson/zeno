@@ -2,7 +2,13 @@
 // Este módulo só é importado dinamicamente atrás de `import.meta.env.DEV`, então não entra no
 // build de produção. Os dados simulam o PC de teste (i5-9400F, RX 5500 XT, 16 GB).
 import type {
+  ActionRecord,
   CrashEvent,
+  DnsProvider,
+  FixRun,
+  FixStep,
+  GameModeItem,
+  StartupItem,
   DriverDevice,
   GameFrame,
   GameSession,
@@ -216,7 +222,8 @@ export function createMockHost(): Host {
     overlay: { hotkey: 'Shift+F10', position: 'top-left', useRtss: false, items: ['fps', 'frametime', 'cpu', 'gpu', 'temps'] },
     autostart: false,
     theme: 'light',
-    aiKeySet: false
+    aiKeySet: false,
+    aiAutoSafeActions: true
   };
   let overlayConfig: OverlayConfig = { ...settings.overlay, rtssRunning: false };
   let overlayActive = false;
@@ -320,6 +327,82 @@ export function createMockHost(): Host {
     }
   };
 
+  // ---- v2 -----------------------------------------------------------------------------------
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+  const nowIso = (): string => new Date().toISOString();
+  let actionSeq = 0;
+  const actions: ActionRecord[] = [
+    { id: 'a0', time: new Date(Date.now() - 86_400_000).toISOString(), origin: 'user', action: 'startup.setEnabled', title: 'Desativou "Steam" na inicialização', result: 'ok', undoable: true }
+  ];
+  const logAction = (origin: 'user' | 'ai', action: string, title: string, undoable = true): void => {
+    actions.unshift({ id: `a${++actionSeq}`, time: nowIso(), origin, action, title, result: 'ok', undoable });
+  };
+  let dduDownloaded = false;
+  let dns: DnsProvider | 'dhcp' = 'dhcp';
+  const gameItems: GameModeItem[] = [
+    { id: 'ultimatePowerPlan', active: false, supported: true, requiresRestart: false, undoable: true, state: 'Plano atual: Alto desempenho' },
+    { id: 'windowsGameMode', active: true, supported: true, requiresRestart: false, undoable: true, state: 'Ligado' },
+    { id: 'hags', active: false, supported: true, requiresRestart: true, undoable: true, state: 'Desligado' },
+    {
+      id: 'closeBackgroundApps',
+      active: false,
+      supported: true,
+      requiresRestart: false,
+      undoable: false,
+      apps: [
+        { process: 'chrome.exe', name: 'Google Chrome', memoryMb: 1840, count: 23 },
+        { process: 'Discord.exe', name: 'Discord', memoryMb: 420, count: 6 },
+        { process: 'OneDrive.exe', name: 'Microsoft OneDrive', memoryMb: 95, count: 1 }
+      ]
+    },
+    { id: 'clearShaderCache', active: false, supported: true, requiresRestart: false, undoable: false, state: '1,2 GB em cache' },
+    { id: 'disableXboxGameBarCapture', active: false, supported: true, requiresRestart: false, undoable: true, state: 'Captura ligada' }
+  ];
+  const startup: StartupItem[] = [
+    { id: 'hkcu:Discord', name: 'Discord', publisher: 'Discord Inc.', command: '"C:\\Users\\Zeno\\AppData\\Local\\Discord\\Update.exe" --processStart Discord.exe', location: 'HKCU Run', enabled: true, impact: 'alto', impactSource: 'tempo de carga no último boot', signed: true },
+    { id: 'hkcu:Steam', name: 'Steam', publisher: 'Valve Corp.', command: '"C:\\Program Files (x86)\\Steam\\steam.exe" -silent', location: 'HKCU Run', enabled: false, impact: 'médio', impactSource: null, signed: true },
+    { id: 'hklm:SecurityHealth', name: 'Windows Security notification icon', publisher: 'Microsoft Corporation', command: '%windir%\\system32\\SecurityHealthSystray.exe', location: 'HKLM Run', enabled: true, impact: 'baixo', impactSource: null, signed: true },
+    { id: 'folder:Updater.lnk', name: 'Updater', publisher: null, command: 'C:\\Users\\Zeno\\AppData\\Roaming\\Updater\\upd.exe', location: 'Pasta Inicializar', enabled: true, impact: null, impactSource: null, signed: false }
+  ];
+  const runs = new Map<string, FixRun>();
+  const pushStep = (run: FixRun, step: Omit<FixStep, 'time'>): void => {
+    run.steps.push({ ...step, time: nowIso() });
+    event('fix.update', structuredClone(run));
+  };
+  const setStep = (run: FixRun, actionId: string, patch: Partial<FixStep>): void => {
+    const st = run.steps.find((x) => x.actionId === actionId);
+    if (st) Object.assign(st, patch);
+    event('fix.update', structuredClone(run));
+  };
+  const finishRun = async (run: FixRun): Promise<void> => {
+    await sleep(1500);
+    if (run.status === 'cancelled') return;
+    run.status = 'done';
+    run.endedAt = nowIso();
+    run.summary =
+      '## Resultado\nOs arquivos do sistema estão íntegros e o driver da **RX 5500 XT** foi reinstalado.\n\n- Se a tela voltar a piscar, teste com apenas um pente de RAM.\n- Mantenha a GPU abaixo de **85 °C**.';
+    event('fix.update', structuredClone(run));
+  };
+  const driveRun = async (run: FixRun): Promise<void> => {
+    pushStep(run, { actionId: 's1', kind: 'thought', title: 'O erro 0x141 indica que o driver de vídeo travou. Vou conferir os arquivos do sistema e o histórico do driver.', state: 'done' });
+    await sleep(1200);
+    pushStep(run, { actionId: 's2', kind: 'action', tool: 'run_sfc', title: 'Verificar arquivos do sistema (sfc /scannow)', risk: 'safe', state: settings.aiAutoSafeActions ? 'running' : 'pending_approval' });
+    run.status = settings.aiAutoSafeActions ? 'running' : 'waiting_approval';
+    if (!settings.aiAutoSafeActions) {
+      event('fix.update', structuredClone(run));
+      return;
+    }
+    await sleep(2500);
+    setStep(run, 's2', { state: 'ok', output: 'A Proteção de Recursos do Windows não encontrou violações de integridade.' });
+    logAction('ai', 'run_sfc', 'IA: verificou os arquivos do sistema (sfc)', false);
+    await askRollback(run);
+  };
+  const askRollback = async (run: FixRun): Promise<void> => {
+    await sleep(800);
+    run.status = 'waiting_approval';
+    pushStep(run, { actionId: 's3', kind: 'action', tool: 'gpu_install_version', title: 'Reinstalar o driver AMD 25.9.1 (versão anterior, estava estável)', detail: 'Cria um ponto de restauração antes. A tela pode piscar durante a instalação.', risk: 'risky', state: 'pending_approval' });
+  };
+
   type Handler = (params: never) => Promise<unknown> | unknown;
   const handlers: { [M in keyof Methods]: Handler } = {
     'system.info': () => SYSTEM,
@@ -393,7 +476,162 @@ export function createMockHost(): Host {
       if (aiKey !== undefined) settings.aiKeySet = aiKey.length > 0;
       return settings;
     },
-    'app.ping': () => ({ version: '0.1.0-mock' })
+    'app.ping': () => ({ version: '0.1.0-mock' }),
+    // ---- v2 ---------------------------------------------------------------------------------
+    'gpu.versions': async () => {
+      await sleep(1200);
+      return {
+        gpu: { name: 'AMD Radeon RX 5500 XT', vendor: 'amd', installedVersion: '25.9.1' },
+        versions: [
+          { id: 'vendor:25.11.1', version: '25.11.1', wddmVersion: '32.0.21030.2001', releaseDate: '2025-11-12', source: 'vendor', installable: false, url: 'https://www.amd.com/en/support/downloads/drivers.html', notes: 'Versão recomendada mais nova.' },
+          { id: 'local:oem42.inf', version: '25.9.1', wddmVersion: '32.0.21025.10016', releaseDate: '2025-09-18', source: 'local', installable: true, url: null, notes: 'Instalada agora.' },
+          { id: 'local:oem17.inf', version: '25.6.1', wddmVersion: '32.0.21013.1000', releaseDate: '2025-06-03', source: 'local', installable: true, url: null, notes: 'Já está no PC (DriverStore).' }
+        ],
+        vendorError: null
+      };
+    },
+    'gpu.installVersion': async (p: Methods['gpu.installVersion']['params']) => {
+      await progress([['restore_point', 'Criando ponto de restauração…'], ['install', 'Instalando o driver…']], 3000);
+      logAction('user', 'gpu.installVersion', `Instalou o driver de vídeo ${p.id.split(':')[1] ?? p.id}`);
+      return { ok: true, rebootRequired: true, message: 'Driver instalado. Reinicie o PC para concluir.' };
+    },
+    'gpu.ddu.status': () => ({ downloaded: dduDownloaded, version: dduDownloaded ? '18.1.3.5' : null, path: dduDownloaded ? 'C:\\ProgramData\\Zeno\\ddu\\Display Driver Uninstaller.exe' : null }),
+    'gpu.ddu.prepare': async () => {
+      await progress([['download', 'Baixando o DDU do site oficial…'], ['verify', 'Conferindo a assinatura digital…']], 3000);
+      dduDownloaded = true;
+      return { downloaded: true, version: '18.1.3.5', path: 'C:\\ProgramData\\Zeno\\ddu\\Display Driver Uninstaller.exe' };
+    },
+    'gpu.ddu.run': (p: Methods['gpu.ddu.run']['params']) => {
+      logAction('user', 'gpu.ddu.run', `Agendou a remoção limpa do driver ${p.vendor.toUpperCase()} (DDU) no Modo Seguro`, false);
+      return { ok: true, message: p.restartNow ? 'O PC vai reiniciar no Modo Seguro.' : 'Tudo pronto. A remoção roda no próximo reinício.' };
+    },
+    'system.restart': () => ({ ok: true, message: 'Mock: o PC reiniciaria agora.' }),
+    'fix.start': (p: Methods['fix.start']['params']) => {
+      if (!settings.aiKeySet) throw { code: 'ai_not_configured', message: 'Configure a chave da API Claude em Ajustes.' };
+      const run: FixRun = { runId: `r${runs.size + 1}`, crashId: p.crashId, status: 'running', startedAt: nowIso(), endedAt: null, summary: null, steps: [] };
+      runs.set(run.runId, run);
+      void driveRun(run);
+      return { runId: run.runId };
+    },
+    'fix.approve': (p: Methods['fix.approve']['params']) => {
+      const run = runs.get(p.runId);
+      if (!run) throw { code: 'not_found', message: 'Execução não encontrada.' };
+      run.status = 'running';
+      if (!p.approved) {
+        setStep(run, p.actionId, { state: 'rejected' });
+        void finishRun(run);
+        return { ok: true };
+      }
+      setStep(run, p.actionId, { state: 'running' });
+      void (async () => {
+        await sleep(2500);
+        setStep(run, p.actionId, { state: 'ok', output: p.actionId === 's2' ? 'Nenhuma violação de integridade.' : 'Driver 25.9.1 reinstalado.' });
+        if (p.actionId === 's2') return askRollback(run);
+        logAction('ai', 'gpu_install_version', 'IA: reinstalou o driver de vídeo 25.9.1');
+        run.status = 'waiting_manual';
+        pushStep(run, { actionId: 's4', kind: 'manual', title: 'Teste com um pente de RAM por vez', detail: 'Desligue o PC, tire um dos pentes e jogue por 30 minutos. Depois troque.', state: 'waiting_user' });
+      })();
+      return { ok: true };
+    },
+    'fix.manualDone': (p: Methods['fix.manualDone']['params']) => {
+      const run = runs.get(p.runId);
+      if (!run) throw { code: 'not_found', message: 'Execução não encontrada.' };
+      run.status = 'running';
+      setStep(run, p.actionId, { state: p.result });
+      void finishRun(run);
+      return { ok: true };
+    },
+    'fix.cancel': (p: Methods['fix.cancel']['params']) => {
+      const run = runs.get(p.runId);
+      if (run) {
+        run.status = 'cancelled';
+        run.endedAt = nowIso();
+        event('fix.update', structuredClone(run));
+      }
+      return { ok: true };
+    },
+    'fix.get': (p: Methods['fix.get']['params']) => {
+      const run = runs.get(p.runId);
+      if (!run) throw { code: 'not_found', message: 'Execução não encontrada.' };
+      return run;
+    },
+    'fix.list': (p: Methods['fix.list']['params']) => ({ runs: [...runs.values()].filter((r) => !p.crashId || r.crashId === p.crashId) }),
+    'health.disks': async () => {
+      await sleep(600);
+      return {
+        disks: [
+          { model: 'Kingston NV2 500GB', type: 'NVMe', sizeGb: 500, healthStatus: 'Healthy', tempC: 41, wearPct: 7, powerOnHours: 6120, readErrors: 0, writeErrors: 0, mediaErrors: 0, unsafeShutdowns: 38, availableSparePct: 100, source: 'NVMe SMART', assessment: 'Saudável. 7% da vida útil usada.' },
+          { model: 'Seagate ST1000DM010', type: 'HDD', sizeGb: 1000, healthStatus: 'Warning', tempC: 36, wearPct: null, powerOnHours: 31480, readErrors: 12, writeErrors: 0, mediaErrors: null, unsafeShutdowns: null, availableSparePct: null, source: 'Storage Reliability Counter', assessment: 'Atenção: 12 erros de leitura. Faça backup do que for importante.' }
+        ]
+      };
+    },
+    'health.memtest.schedule': (p: Methods['health.memtest.schedule']['params']) => {
+      logAction('user', 'health.memtest.schedule', 'Agendou o Diagnóstico de Memória do Windows', false);
+      return { ok: true, message: p.restartNow ? 'O PC vai reiniciar para testar a memória.' : 'O teste roda no próximo reinício.' };
+    },
+    'health.memtest.results': () => ({ lastRun: '2026-12-06T23:16:29.416Z', passed: true, message: 'O Diagnóstico de Memória do Windows não encontrou erros.' }),
+    'gamemode.status': () => ({ active: gameItems.some((i) => i.active && i.id !== 'windowsGameMode'), items: structuredClone(gameItems) }),
+    'gamemode.apply': async (p: Methods['gamemode.apply']['params']) => {
+      await sleep(1500);
+      const results = p.items.map((id) => {
+        const it = gameItems.find((i) => i.id === id);
+        if (it && it.undoable !== false) it.active = true;
+        return { id, ok: true, message: id === 'closeBackgroundApps' ? `Fechou ${p.closeApps?.length ?? 0} app(s).` : 'Aplicado.' };
+      });
+      logAction('user', 'gamemode.apply', 'Ativou o Modo Jogo');
+      return { results, rebootRequired: p.items.includes('hags') };
+    },
+    'gamemode.revert': async () => {
+      await sleep(1000);
+      for (const it of gameItems) if (it.undoable !== false && it.id !== 'windowsGameMode') it.active = false;
+      logAction('user', 'gamemode.revert', 'Desfez o Modo Jogo', false);
+      return { results: [{ id: 'all', ok: true, message: 'Configurações anteriores restauradas.' }], rebootRequired: false };
+    },
+    'startup.list': () => ({ items: structuredClone(startup) }),
+    'startup.setEnabled': (p: Methods['startup.setEnabled']['params']) => {
+      const it = startup.find((i) => i.id === p.id);
+      if (!it) throw { code: 'not_found', message: 'Item não encontrado.' };
+      it.enabled = p.enabled;
+      logAction('user', 'startup.setEnabled', `${p.enabled ? 'Ativou' : 'Desativou'} "${it.name}" na inicialização`);
+      return { ok: true };
+    },
+    'net.ping': async () => {
+      for (let i = 1; i <= 5; i++) {
+        event('net.progress', { percent: i * 20, message: `Medindo… (${i}/5)` });
+        await sleep(400);
+      }
+      return {
+        results: [
+          { target: '1.1.1.1', name: 'Cloudflare', method: 'icmp', avgMs: 14.2, minMs: 12, maxMs: 19, jitterMs: 1.8, lossPct: 0, samples: 20 },
+          { target: 'valve-gru', name: 'Steam (São Paulo)', method: 'tcp', avgMs: 22.7, minMs: 19, maxMs: 41, jitterMs: 5.4, lossPct: 0, samples: 20 },
+          { target: 'riot-br', name: 'Riot (Brasil)', method: 'tcp', avgMs: null, jitterMs: null, lossPct: 100, samples: 20, error: 'Sem resposta.' }
+        ]
+      };
+    },
+    'net.dns.benchmark': async () => {
+      await sleep(2000);
+      return {
+        current: { adapter: 'Ethernet', servers: dns === 'dhcp' ? ['192.168.0.1'] : ['1.1.1.1'], provider: dns },
+        results: [
+          { provider: 'current', name: 'Atual (roteador)', servers: ['192.168.0.1'], avgMs: 38.5, failures: 0 },
+          { provider: 'cloudflare', name: 'Cloudflare', servers: ['1.1.1.1', '1.0.0.1'], avgMs: 11.2, failures: 0 },
+          { provider: 'google', name: 'Google', servers: ['8.8.8.8', '8.8.4.4'], avgMs: 16.9, failures: 0 },
+          { provider: 'quad9', name: 'Quad9', servers: ['9.9.9.9', '149.112.112.112'], avgMs: 24.1, failures: 1 }
+        ]
+      };
+    },
+    'net.dns.set': (p: Methods['net.dns.set']['params']) => {
+      dns = p.provider === 'auto' ? 'dhcp' : p.provider;
+      logAction('user', 'net.dns.set', p.provider === 'auto' ? 'Voltou o DNS para automático' : `Trocou o DNS para ${p.provider}`);
+      return { ok: true, message: 'DNS alterado.' };
+    },
+    'actions.list': () => ({ actions: structuredClone(actions) }),
+    'actions.undo': (p: Methods['actions.undo']['params']) => {
+      const a = actions.find((x) => x.id === p.id);
+      if (!a || !a.undoable || a.undone) throw { code: 'not_undoable', message: 'Esta ação não pode ser desfeita.' };
+      a.undone = true;
+      return { ok: true, message: 'Ação desfeita.' };
+    }
   };
 
   return {
@@ -438,6 +676,9 @@ export function createMockHost(): Host {
       return autostart;
     },
     getAutostart: async () => autostart,
-    appVersion: async () => '0.1.0-mock'
+    appVersion: async () => '0.1.0-mock',
+    async openUrl(url) {
+      window.open(url, '_blank', 'noopener');
+    }
   };
 }

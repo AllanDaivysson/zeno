@@ -8,6 +8,7 @@
     "core:app:allow-version",
     "allow-svc-send",
     "allow-svc-status",
+    "allow-open-url",
     "allow-overlay-configure",
     "allow-overlay-get-config",
     "allow-overlay-set-active",

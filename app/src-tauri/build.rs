@@ -21,6 +21,7 @@ fn main() {
     let commands = tauri_build::AppManifest::new().commands(&[
         "svc_send",
         "svc_status",
+        "open_url",
         "overlay_configure",
         "overlay_get_config",
         "overlay_set_active",

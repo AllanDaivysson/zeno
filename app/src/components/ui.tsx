@@ -97,7 +97,7 @@ export function Pill({ icon, children, busy, primary, className = '', ...rest }:
   );
 }
 
-export function Btn({ children, variant, small, busy, className = '', ...rest }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'danger'; small?: boolean; busy?: boolean }) {
+export function Btn({ children, variant, small, busy, className = '', ...rest }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'danger' | 'danger-solid'; small?: boolean; busy?: boolean }) {
   return (
     <button type="button" className={`btn${variant ? ` ${variant}` : ''}${small ? ' small' : ''} ${className}`} aria-busy={busy ? 'true' : undefined} {...rest}>
       {busy ? <Loader2 size={14} className="spin" /> : null}

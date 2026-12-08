@@ -14,6 +14,9 @@ if (args.Contains("--dump-sensors"))
     return 0;
 }
 
+// Páginas de código OEM (saída de chkdsk/dism/netsh).
+Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+
 // stderr em UTF-8 (o app lê o log como UTF-8; o padrão seria a página de código OEM).
 Console.SetError(new StreamWriter(Console.OpenStandardError(), new UTF8Encoding(false)) { AutoFlush = true });
 

@@ -33,6 +33,37 @@ fn svc_status(sidecar: tauri::State<'_, Sidecar>) -> SvcStatus {
     sidecar.status()
 }
 
+/// Domínios oficiais que o app pode abrir no navegador (páginas de driver e notas de versão).
+const ALLOWED_URL_HOSTS: &[&str] = &["nvidia.com", "amd.com", "intel.com", "wagnardsoft.com", "microsoft.com"];
+
+/// Valida um link https de um domínio permitido (ou subdomínio), sem caracteres de controle ou aspas.
+fn validate_url(url: &str) -> Result<(), String> {
+    let rest = url.strip_prefix("https://").ok_or("Só links https podem ser abertos.")?;
+    if url.len() > 2048 || url.chars().any(|c| c.is_control() || c == '"' || c == ' ') {
+        return Err("Link inválido.".into());
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    if host.contains('@') || host.contains(':') {
+        return Err("Link inválido.".into());
+    }
+    if ALLOWED_URL_HOSTS.iter().any(|d| host == *d || host.ends_with(&format!(".{d}"))) {
+        Ok(())
+    } else {
+        Err(format!("O Zeno só abre sites oficiais dos fabricantes (recusado: {host})."))
+    }
+}
+
+/// Abre um link oficial no navegador padrão.
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    validate_url(&url)?;
+    std::process::Command::new("explorer.exe")
+        .arg(&url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Não foi possível abrir o navegador: {e}"))
+}
+
 pub fn run() {
     let minimized = std::env::args().any(|a| a == "--minimized");
 
@@ -46,6 +77,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             svc_send,
             svc_status,
+            open_url,
             overlay::overlay_configure,
             overlay::overlay_get_config,
             overlay::overlay_set_active,
@@ -80,4 +112,20 @@ pub fn run() {
             sidecar::shutdown(handle);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_url;
+
+    #[test]
+    fn urls() {
+        assert!(validate_url("https://www.nvidia.com/en-us/drivers/details/288950/").is_ok());
+        assert!(validate_url("https://www.amd.com/en/support").is_ok());
+        assert!(validate_url("http://www.amd.com/").is_err());
+        assert!(validate_url("https://evil.com/?x=amd.com").is_err());
+        assert!(validate_url("https://notamd.com/").is_err());
+        assert!(validate_url("https://amd.com@evil.com/").is_err());
+        assert!(validate_url("https://www.intel.com/a\" b").is_err());
+    }
 }

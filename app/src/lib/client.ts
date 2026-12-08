@@ -12,7 +12,34 @@ export const METHOD_TIMEOUTS: Partial<Record<Method, number>> = {
   'crashes.explainAi': 180_000,
   'crashes.list': 60_000,
   'sensors.history': 30_000,
-  'system.info': 30_000
+  'system.info': 30_000,
+  // v2: tarefas longas (download, medições, varreduras)
+  'gpu.versions': 90_000,
+  'gpu.installVersion': 0,
+  'gpu.ddu.status': 30_000,
+  'gpu.ddu.prepare': 900_000,
+  'gpu.ddu.run': 180_000,
+  'system.restart': 30_000,
+  // fix.*: respostas curtas; o progresso da execução chega por `fix.update`.
+  'fix.start': 30_000,
+  'fix.approve': 15_000,
+  'fix.manualDone': 15_000,
+  'fix.cancel': 15_000,
+  'fix.get': 15_000,
+  'fix.list': 30_000,
+  'health.disks': 90_000,
+  'health.memtest.schedule': 60_000,
+  'health.memtest.results': 60_000,
+  'gamemode.status': 60_000,
+  'gamemode.apply': 300_000,
+  'gamemode.revert': 300_000,
+  'startup.list': 90_000,
+  'startup.setEnabled': 30_000,
+  'net.ping': 300_000,
+  'net.dns.benchmark': 300_000,
+  'net.dns.set': 60_000,
+  'actions.list': 30_000,
+  'actions.undo': 300_000
 };
 
 export class ServiceError extends Error {
