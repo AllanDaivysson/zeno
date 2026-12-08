@@ -1,22 +1,32 @@
 using System.Globalization;
 using System.Management;
 using System.Runtime.InteropServices;
+using Zeno.Service.Fix;
 using Zeno.Service.Hardware;
 
 namespace Zeno.Service.SystemOps;
 
+/// <summary>Resultado da tentativa. <see cref="Ok"/> só é true se há de fato um ponto para voltar.</summary>
+public sealed record RestorePointResult(RecoveryStatus Status, string Message)
+{
+    public bool Ok => RiskPolicy.IsRecoverable(Status);
+}
+
 /// <summary>Ponto de restauração do sistema (WMI root\default:SystemRestore).</summary>
 public static class RestorePoint
 {
+    private static readonly TimeSpan WindowsThrottle = TimeSpan.FromHours(24);
+
     /// <summary>
     /// CreateRestorePoint (tipo 10 = DEVICE_DRIVER_INSTALL / 12 = MODIFY_SETTINGS, evento 100 = BEGIN_SYSTEM_CHANGE).
-    /// O Windows ignora silenciosamente pedidos feitos menos de 24 h após o último ponto; isso é detectado e informado.
+    /// Confere DEPOIS da chamada se um ponto novo apareceu: o Windows responde 0 mesmo quando ignora o pedido
+    /// (menos de 24 h desde o último). Nunca informa "criado" sem ver o ponto novo.
     /// </summary>
-    public static (bool Ok, string Message) Create(string description = "Zeno - antes de instalar drivers", int type = 10)
+    public static RestorePointResult Create(string description = "Zeno - antes de instalar drivers", int type = 10)
     {
         try
         {
-            var before = Latest();
+            var before = LatestUtc();
             var scope = new ManagementScope(@"\\.\root\default");
             scope.Connect();
             using var cls = new ManagementClass(scope, new ManagementPath("SystemRestore"), null);
@@ -26,38 +36,57 @@ public static class RestorePoint
             inParams["EventType"] = 100;
             using var outParams = cls.InvokeMethod("CreateRestorePoint", inParams, null);
             uint rv = Convert.ToUInt32(outParams["ReturnValue"], CultureInfo.InvariantCulture);
-            if (rv != 0)
-            {
-                return (false, rv switch
-                {
-                    1058 => "Não foi possível criar o ponto de restauração: a Proteção do Sistema está desativada (ative-a em \"Criar um ponto de restauração\" no Painel de Controle).",
-                    0x80070005 => "Não foi possível criar o ponto de restauração: permissão negada (execute o Zeno como administrador).",
-                    _ => $"Não foi possível criar o ponto de restauração (código {rv}).",
-                });
-            }
-            var after = Latest();
-            if (after != null && after != before) return (true, "Ponto de restauração criado.");
-            if (before is { } b && DateTime.Now - b < TimeSpan.FromHours(24))
-                return (true, $"O Windows não criou um novo ponto porque já existe um recente ({b:dd/MM HH:mm}); ele pode ser usado para desfazer a alteração.");
-            return (false, "O Windows não criou o ponto de restauração. Verifique se a Proteção do Sistema está ativada para a unidade C:.");
+            var r = Evaluate(rv, before, rv == 0 ? LatestUtc() : null, DateTime.UtcNow);
+            Log.Info($"Ponto de restauração: {r.Status} (código {rv}).");
+            return r;
         }
         catch (ManagementException ex)
         {
-            return (false, ex.ErrorCode == ManagementStatus.AccessDenied
+            return Fail(ex.ErrorCode == ManagementStatus.AccessDenied
                 ? "Não foi possível criar o ponto de restauração: permissão negada (execute o Zeno como administrador)."
                 : "Não foi possível criar o ponto de restauração: " + ex.Message);
         }
         catch (UnauthorizedAccessException)
         {
-            return (false, "Não foi possível criar o ponto de restauração: permissão negada (execute o Zeno como administrador).");
+            return Fail("Não foi possível criar o ponto de restauração: permissão negada (execute o Zeno como administrador).");
         }
         catch (COMException ex)
         {
-            return (false, $"Não foi possível criar o ponto de restauração (0x{ex.HResult:X8}).");
+            return Fail($"Não foi possível criar o ponto de restauração (0x{ex.HResult:X8}).");
         }
     }
 
-    private static DateTime? Latest()
+    private static RestorePointResult Fail(string msg)
+    {
+        Log.Warn(msg);
+        return new RestorePointResult(RecoveryStatus.Failed, msg);
+    }
+
+    /// <summary>
+    /// Interpreta o retorno do WMI e os pontos antes/depois (UTC). Regra:
+    /// código != 0 → falhou; ponto novo apareceu → criado; nada novo mas há um com menos de 24 h → reaproveitado;
+    /// caso contrário → falhou (Proteção do Sistema desligada ou o Windows recusou).
+    /// </summary>
+    internal static RestorePointResult Evaluate(uint rv, DateTime? beforeUtc, DateTime? afterUtc, DateTime nowUtc)
+    {
+        if (rv != 0)
+        {
+            return new RestorePointResult(RecoveryStatus.Failed, rv switch
+            {
+                1058 => "Não foi possível criar o ponto de restauração: a Proteção do Sistema está desativada (ative-a em \"Criar um ponto de restauração\" no Painel de Controle).",
+                0x80070005 => "Não foi possível criar o ponto de restauração: permissão negada (execute o Zeno como administrador).",
+                _ => $"Não foi possível criar o ponto de restauração (código {rv}).",
+            });
+        }
+        if (afterUtc != null && (beforeUtc == null || afterUtc > beforeUtc))
+            return new RestorePointResult(RecoveryStatus.Created, "Ponto de restauração criado.");
+        if (beforeUtc is { } b && nowUtc - b < WindowsThrottle && nowUtc >= b)
+            return new RestorePointResult(RecoveryStatus.RecentExists,
+                $"O Windows não criou um ponto novo porque já existe um recente (de {b.ToLocalTime():dd/MM HH:mm}); é esse ponto que será usado para desfazer. Alterações feitas depois dele também seriam desfeitas.");
+        return new RestorePointResult(RecoveryStatus.Failed, "O Windows não criou o ponto de restauração. Verifique se a Proteção do Sistema está ativada para a unidade C:.");
+    }
+
+    private static DateTime? LatestUtc()
     {
         try
         {
@@ -65,7 +94,8 @@ public static class RestorePoint
             foreach (var o in SystemInfoProvider.Query("SELECT CreationTime FROM SystemRestore", @"root\default"))
             {
                 var s = SystemInfoProvider.Str(o, "CreationTime");
-                if (s.Length >= 14 && DateTime.TryParseExact(s[..14], "yyyyMMddHHmmss", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var t))
+                if (s.Length >= 14 && DateTime.TryParseExact(s[..14], "yyyyMMddHHmmss", CultureInfo.InvariantCulture,
+                        DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var t))
                 {
                     if (latest == null || t > latest) latest = t;
                 }

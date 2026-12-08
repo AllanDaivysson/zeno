@@ -43,8 +43,12 @@ public sealed class Settings
     public bool Autostart { get; set; }
     public string Theme { get; set; } = "system";
 
-    /// <summary>v2: a IA pode executar ações seguras sem pedir aprovação.</summary>
-    public bool AiAutoSafeActions { get; set; } = true;
+    /// <summary>
+    /// A IA pode executar ações de risco "seguro" (só verificam ou têm desfazer) sem pedir aprovação.
+    /// DESLIGADO por padrão: só quem ligar explicitamente em Ajustes tem execução automática.
+    /// Ações moderadas e críticas pedem aprovação sempre, independentemente disto.
+    /// </summary>
+    public bool AiAutoSafeActions { get; set; }
 
     /// <summary>Somente leitura para o app: indica se há chave da API salva. A chave nunca sai do serviço.</summary>
     public bool AiKeySet { get; set; }
@@ -236,23 +240,46 @@ public sealed class SettingsStore
         lock (_lock)
         {
             if (!File.Exists(_keyPath)) return null;
+            byte[]? plain = null;
             try
             {
-                var plain = ProtectedData.Unprotect(File.ReadAllBytes(_keyPath), Entropy, DataProtectionScope.CurrentUser);
+                plain = ProtectedData.Unprotect(File.ReadAllBytes(_keyPath), Entropy, DataProtectionScope.CurrentUser);
                 return Encoding.UTF8.GetString(plain);
             }
             catch (CryptographicException ex)
             {
-                Log.Warn("Não foi possível descriptografar a chave da API (outro usuário/máquina?): " + ex.Message);
+                // Só o tipo do erro: a mensagem do DPAPI não contém a chave, mas nada do conteúdo vai para o log.
+                Log.Warn("Não foi possível descriptografar a chave da API (outro usuário/máquina?): " + ex.GetType().Name);
                 return null;
+            }
+            finally
+            {
+                if (plain != null) CryptographicOperations.ZeroMemory(plain);
             }
         }
     }
 
+    /// <summary>Formato mínimo de uma chave da API: sem espaços/controles e tamanho razoável (não grava lixo colado por engano).</summary>
+    internal static bool LooksLikeApiKey(string key) =>
+        key.Length is >= 20 and <= 400 && key.All(c => c > ' ' && c < 127);
+
     private void SaveKey(string key)
     {
-        var enc = ProtectedData.Protect(Encoding.UTF8.GetBytes(key), Entropy, DataProtectionScope.CurrentUser);
-        File.WriteAllBytes(_keyPath, enc);
+        if (!LooksLikeApiKey(key))
+            throw new ServiceException("invalid_params", "A chave da API parece inválida (verifique se copiou a chave inteira, sem espaços).");
+        var plain = Encoding.UTF8.GetBytes(key);
+        try
+        {
+            // DPAPI no escopo do usuário + entropia própria: outro usuário do PC (ou o arquivo copiado para outra máquina) não abre.
+            var enc = ProtectedData.Protect(plain, Entropy, DataProtectionScope.CurrentUser);
+            var tmp = _keyPath + ".tmp";
+            File.WriteAllBytes(tmp, enc);
+            File.Move(tmp, _keyPath, overwrite: true);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plain);
+        }
     }
 
     private void DeleteKey()

@@ -38,7 +38,8 @@ public static class Log
 
     private static void Write(string level, string message)
     {
-        var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{level}] {message}";
+        // Nada de chaves, tokens ou caminho do perfil no log (stderr e arquivo).
+        var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{level}] {Util.Secrets.Redact(message)}";
         lock (Lock)
         {
             if (_stderr)

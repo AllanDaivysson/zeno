@@ -225,6 +225,8 @@ export interface DduStatus {
   downloaded: boolean;
   version: string | null;
   path: string | null;
+  /** há uma limpeza agendada que ainda não rodou (pode ser cancelada) */
+  pending?: boolean;
 }
 
 export type DduAfterwards = 'none' | 'installLatest' | 'installVersion';
@@ -237,6 +239,8 @@ export interface DduRunParams {
   restartNow?: boolean;
 }
 
+export type FixRisk = 'info' | 'safe' | 'moderate' | 'critical' | 'risky';
+
 export type FixStatus = 'running' | 'waiting_approval' | 'waiting_manual' | 'done' | 'failed' | 'cancelled';
 export type FixStepState = 'pending_approval' | 'running' | 'ok' | 'failed' | 'rejected' | 'waiting_user' | 'done' | 'cant' | 'skipped';
 
@@ -247,7 +251,10 @@ export interface FixStep {
   tool?: string;
   title: string;
   detail?: string;
-  risk?: 'safe' | 'risky';
+  /** definido pelo serviço; 'risky' só em execuções antigas */
+  risk?: FixRisk;
+  /** ação crítica parada por falta de ponto de restauração: pedir consentimento explícito */
+  recoveryWarning?: string;
   state: FixStepState;
   output?: string;
 }
@@ -501,9 +508,10 @@ export interface Methods {
   'gpu.ddu.status': { params: undefined; result: DduStatus };
   'gpu.ddu.prepare': { params: undefined; result: DduStatus };
   'gpu.ddu.run': { params: DduRunParams; result: OkMessage };
+  'gpu.ddu.cancel': { params: undefined; result: OkMessage };
   'system.restart': { params: { delaySec: number }; result: OkMessage };
   'fix.start': { params: { crashId: string }; result: { runId: string } };
-  'fix.approve': { params: { runId: string; actionId: string; approved: boolean }; result: unknown };
+  'fix.approve': { params: { runId: string; actionId: string; approved: boolean; withoutRestorePoint?: boolean }; result: unknown };
   'fix.manualDone': { params: { runId: string; actionId: string; result: ManualResult; note?: string }; result: unknown };
   'fix.cancel': { params: { runId: string }; result: unknown };
   'fix.get': { params: { runId: string }; result: FixRun };

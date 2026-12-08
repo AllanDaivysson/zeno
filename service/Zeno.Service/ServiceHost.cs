@@ -205,6 +205,7 @@ public sealed class ServiceHost : IDisposable
             return await _gpu.InstallVersionAsync(id, ctx.GetBool("createRestorePoint") ?? true, "user", ctx.Cancellation).ConfigureAwait(false);
         });
         r.Register("gpu.ddu.status", _ => _gpu.DduStatus());
+        r.Register("gpu.ddu.cancel", async ctx => await _gpu.DduCancelAsync("user", ctx.Cancellation).ConfigureAwait(false));
         r.Register("gpu.ddu.prepare", async ctx => await _gpu.DduPrepareAsync(ctx.Cancellation).ConfigureAwait(false));
         r.Register("gpu.ddu.run", async ctx =>
         {
@@ -224,7 +225,8 @@ public sealed class ServiceHost : IDisposable
         r.Register("fix.start", async ctx =>
             await _fix.StartAsync(ctx.GetString("crashId") ?? throw new ServiceException("invalid_params", "Informe o crashId."), ctx.Cancellation).ConfigureAwait(false));
         r.Register("fix.approve", ctx => _fix.Approve(Req(ctx, "runId"), Req(ctx, "actionId"),
-            ctx.GetBool("approved") ?? throw new ServiceException("invalid_params", "Informe approved (true/false).")));
+            ctx.GetBool("approved") ?? throw new ServiceException("invalid_params", "Informe approved (true/false)."),
+            ctx.GetBool("withoutRestorePoint") ?? false));
         r.Register("fix.manualDone", ctx => _fix.ManualDone(Req(ctx, "runId"), Req(ctx, "actionId"), Req(ctx, "result"), ctx.GetString("note")));
         r.Register("fix.cancel", ctx => _fix.Cancel(Req(ctx, "runId")));
         r.Register("fix.get", ctx => _fix.Get(Req(ctx, "runId")));

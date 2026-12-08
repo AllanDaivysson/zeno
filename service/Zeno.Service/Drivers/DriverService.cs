@@ -499,7 +499,11 @@ public sealed partial class DriverService : IDisposable
         _ => $"Falha ao instalar (código 0x{hr:X8}).",
     };
 
-    private static (bool Ok, string Message) CreateRestorePoint() => SystemOps.RestorePoint.Create();
+    private static (bool Ok, string Message) CreateRestorePoint()
+    {
+        var r = SystemOps.RestorePoint.Create();
+        return (r.Ok, r.Message);
+    }
 
     public void Dispose() => _wua.Dispose();
 }

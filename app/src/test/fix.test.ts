@@ -1,0 +1,45 @@
+import { describe, expect, it } from 'vitest';
+import { pendingSteps, riskInfo } from '../lib/fix';
+import type { FixRun, FixStep } from '../types';
+
+describe('riskInfo', () => {
+  it('rotula os quatro níveis do serviço', () => {
+    expect(riskInfo('info').label).toBe('Leitura');
+    expect(riskInfo('safe').label).toBe('Segura');
+    expect(riskInfo('moderate').label).toBe('Moderada');
+    expect(riskInfo('critical').label).toBe('Crítica');
+  });
+
+  it('crítico usa o nível de alerta mais alto e avisa sobre reinício/drivers/rede', () => {
+    const c = riskInfo('critical');
+    expect(c.level).toBe('critical');
+    expect(c.approval).toMatch(/drivers/);
+    expect(c.approval).toMatch(/reiniciar/);
+  });
+
+  it('nível desconhecido ou ausente é tratado como crítico (nunca como seguro)', () => {
+    expect(riskInfo(undefined).level).toBe('critical');
+    expect(riskInfo('qualquer' as never).level).toBe('critical');
+  });
+
+  it('mantém compatibilidade com execuções antigas ("risky")', () => {
+    expect(riskInfo('risky').label).toBe('Arriscada');
+    expect(riskInfo('risky').level).toBe('warning');
+  });
+});
+
+describe('pendingSteps', () => {
+  const step = (s: Partial<FixStep>): FixStep => ({ actionId: 'a', time: '2026-12-08T00:00:00Z', kind: 'action', title: 't', state: 'ok', ...s });
+  it('inclui ação crítica parada por falta de ponto de restauração', () => {
+    const run = {
+      runId: 'r',
+      crashId: 'c',
+      status: 'waiting_approval',
+      startedAt: '2026-12-08T00:00:00Z',
+      endedAt: null,
+      summary: null,
+      steps: [step({ actionId: 'x', risk: 'critical', state: 'pending_approval', recoveryWarning: 'Sem ponto.' }), step({ actionId: 'y' })],
+    } as FixRun;
+    expect(pendingSteps(run).map((s) => s.actionId)).toEqual(['x']);
+  });
+});

@@ -13,82 +13,94 @@ using Zeno.Service.Util;
 
 namespace Zeno.Service.Fix;
 
-/// <summary>Tipo de ferramenta: info (só lê), safe (altera pouco/reversível), risky (precisa de aprovação), manual, finish.</summary>
+/// <summary>Tipo de ferramenta: ação executada pelo serviço, ação manual (pessoa) ou encerramento.</summary>
 public enum ToolKind
 {
-    Info,
-    Safe,
-    Risky,
+    Action,
     Manual,
     Finish,
 }
 
-public sealed record ToolDef(string Name, ToolKind Kind, string Description, string TitlePt, Dictionary<string, object> Properties, bool RequiresReboot = false);
+/// <summary>
+/// Ferramenta do catálogo. <see cref="Risk"/> e <see cref="Effects"/> são fixos aqui no código: a IA não tem como alterá-los.
+/// <see cref="ChangesSystem"/>: exige ponto de restauração antes (regras em <see cref="RiskPolicy.Gate"/>).
+/// <see cref="Reversible"/>: há desfazer registrado no <see cref="ActionLog"/>.
+/// </summary>
+public sealed record ToolDef(string Name, ToolKind Kind, RiskLevel Risk, ToolEffects Effects, string Description, string TitlePt,
+    Dictionary<string, ToolProp> Properties, bool RequiresReboot = false, bool ChangesSystem = false, bool Reversible = false);
 
 /// <summary>
 /// Lista FECHADA de ferramentas que a IA pode pedir. A IA nunca tem shell: cada ferramenta é código do serviço
-/// com parâmetros validados. Todas têm o campo "explanation" (uma linha em pt-BR para leigo).
+/// com parâmetros validados por <see cref="ToolArgs.Validate"/>. Todas têm o campo "explanation" (uma linha em pt-BR para leigo).
 /// </summary>
 public sealed class FixTools
 {
     public const string ExplanationProp = "explanation";
 
-    private static Dictionary<string, object> P(params (string Name, object Schema)[] props)
+    private static Dictionary<string, ToolProp> P(params (string Name, ToolProp Spec)[] props)
     {
-        var d = new Dictionary<string, object>();
+        var d = new Dictionary<string, ToolProp>();
         foreach (var (n, s) in props) d[n] = s;
-        d[ExplanationProp] = new { type = "string", description = "Uma linha em português do Brasil, para leigo, dizendo por que esta ação ajuda." };
+        d[ExplanationProp] = ToolProp.Str("Uma linha em português do Brasil, para leigo, dizendo por que esta ação ajuda.", 400);
         return d;
     }
 
-    private static object Str(string desc) => new { type = "string", description = desc };
-    private static object Int(string desc) => new { type = "integer", description = desc };
-    private static object Enum(string desc, params string[] values) => new { type = "string", description = desc, @enum = values };
-    private static object StrArray(string desc) => new { type = "array", description = desc, items = new { type = "string" } };
-    private static object IntArray(string desc) => new { type = "array", description = desc, items = new { type = "integer" } };
+    private static ToolProp Str(string desc, int max = 500, System.Text.RegularExpressions.Regex? pattern = null) => ToolProp.Str(desc, max, pattern);
+    private static ToolProp Int(string desc, int min, int max) => ToolProp.Int(desc, min, max);
+    private static ToolProp Enum(string desc, params string[] values) => ToolProp.OneOf(desc, values);
+
+    private static ToolDef Info(string name, string desc, string title, Dictionary<string, ToolProp> props) =>
+        new(name, ToolKind.Action, RiskLevel.Info, ToolEffects.None, desc, title, props);
 
     public static readonly IReadOnlyList<ToolDef> All = new List<ToolDef>
     {
-        // ---- só leitura
-        new("get_system_info", ToolKind.Info, "Hardware e Windows do PC (CPU, GPU e driver, RAM, placa-mãe, discos, plano de energia).", "Ler informações do sistema", P()),
-        new("get_crash_details", ToolKind.Info, "Detalhes completos de um evento de crash registrado pelo Zeno.", "Ler detalhes do crash", P(("crash_id", Str("Id do crash.")))),
-        new("get_recent_crashes", ToolKind.Info, "Lista resumida dos crashes dos últimos N dias (1 a 90), para ver se o problema se repete.", "Listar crashes recentes", P(("days", Int("Dias (1 a 90)")))),
-        new("get_sensor_history", ToolKind.Info, "Histórico de sensores gravado pelo Zeno (mínimo, média, máximo e últimos valores).", "Ler histórico de temperaturas e uso",
+        // ---- informativas (só leem; rodam sem perguntar)
+        Info("get_system_info", "Hardware e Windows do PC (CPU, GPU e driver, RAM, placa-mãe, discos, plano de energia).", "Ler informações do sistema", P()),
+        Info("get_crash_details", "Detalhes completos de um evento de crash registrado pelo Zeno.", "Ler detalhes do crash", P(("crash_id", Str("Id do crash.", 120, ToolArgs.SafeId())))),
+        Info("get_recent_crashes", "Lista resumida dos crashes dos últimos N dias (1 a 90), para ver se o problema se repete.", "Listar crashes recentes", P(("days", Int("Dias (1 a 90)", 1, 90)))),
+        Info("get_sensor_history", "Histórico de sensores gravado pelo Zeno (mínimo, média, máximo e últimos valores).", "Ler histórico de temperaturas e uso",
             P(("metric", Enum("Métrica", "cpuTemp", "gpuTemp", "cpuLoad", "gpuLoad", "ramLoad")), ("hours", Enum("Período em horas", "1", "6", "24", "168")))),
-        new("read_event_log", ToolKind.Info, "Lê eventos do log do Windows (System ou Application), filtrando por ids e janela de tempo. Máximo de 50 eventos.", "Ler o log de eventos do Windows",
-            P(("log", Enum("Log", "System", "Application")), ("event_ids", IntArray("Ids de evento (até 20). Lista vazia = todos os níveis Erro/Crítico.")), ("hours_back", Int("Janela em horas (1 a 720)")), ("max_events", Int("Máximo de eventos (1 a 50)")))),
-        new("get_disk_health", ToolKind.Info, "Saúde dos discos: status do Windows, desgaste, temperatura, horas ligadas e erros.", "Ler saúde dos discos", P()),
-        new("get_driver_list", ToolKind.Info, "Drivers de vídeo, rede, áudio e armazenamento instalados, com versão e data.", "Listar drivers instalados", P()),
-        new("list_gpu_driver_versions", ToolKind.Info, "Versões do driver de vídeo disponíveis (guardadas no PC e do fabricante), com ids para instalar.", "Listar versões do driver de vídeo", P()),
-        new("list_startup_items", ToolKind.Info, "Programas que abrem com o Windows, com id, local e se estão ativados.", "Listar programas da inicialização", P()),
-        new("get_action_history", ToolKind.Info, "Histórico de alterações feitas pelo Zeno (usuário e IA), com ids para desfazer.", "Ler histórico de ações", P()),
-        new("get_memory_test_results", ToolKind.Info, "Último resultado do Diagnóstico de Memória do Windows.", "Ler resultado do teste de memória", P()),
+        Info("read_event_log", "Lê eventos do log do Windows (System ou Application), filtrando por ids e janela de tempo. Máximo de 50 eventos.", "Ler o log de eventos do Windows",
+            P(("log", Enum("Log", "System", "Application")), ("event_ids", ToolProp.IntArray("Ids de evento (até 20). Lista vazia = todos os níveis Erro/Crítico.", 20, 1, 65535)),
+              ("hours_back", Int("Janela em horas (1 a 720)", 1, 720)), ("max_events", Int("Máximo de eventos (1 a 50)", 1, 50)))),
+        Info("get_disk_health", "Saúde dos discos: status do Windows, desgaste, temperatura, horas ligadas e erros.", "Ler saúde dos discos", P()),
+        Info("get_driver_list", "Drivers de vídeo, rede, áudio e armazenamento instalados, com versão e data.", "Listar drivers instalados", P()),
+        Info("list_gpu_driver_versions", "Versões do driver de vídeo disponíveis (guardadas no PC e do fabricante), com ids para instalar.", "Listar versões do driver de vídeo", P()),
+        Info("list_startup_items", "Programas que abrem com o Windows, com id, local e se estão ativados.", "Listar programas da inicialização", P()),
+        Info("get_action_history", "Histórico de alterações feitas pelo Zeno (usuário e IA), com ids para desfazer.", "Ler histórico de ações", P()),
+        Info("get_memory_test_results", "Último resultado do Diagnóstico de Memória do Windows.", "Ler resultado do teste de memória", P()),
 
-        // ---- seguras (rodam sozinhas se o usuário permitir)
-        new("run_sfc", ToolKind.Safe, "Executa sfc /scannow (verifica e repara arquivos do Windows; leva até ~15 min).", "Verificar arquivos do Windows (SFC)", P()),
-        new("run_dism_restorehealth", ToolKind.Safe, "Executa DISM /Online /Cleanup-Image /RestoreHealth (repara a imagem do Windows; usa a internet; leva até ~20 min).", "Reparar a imagem do Windows (DISM)", P()),
-        new("run_chkdsk_scan", ToolKind.Safe, "Executa chkdsk C: /scan (verificação online, sem reiniciar).", "Verificar o disco C: (CHKDSK online)", P()),
-        new("clear_temp_files", ToolKind.Safe, "Apaga arquivos temporários com mais de 1 dia (pasta TEMP do usuário e do Windows). Arquivos em uso são pulados.", "Limpar arquivos temporários", P()),
-        new("set_power_plan", ToolKind.Safe, "Troca o plano de energia (o anterior fica guardado para desfazer).", "Trocar o plano de energia", P(("plan", Enum("Plano", "balanced", "high", "ultimate")))),
+        // ---- seguras (só verificam, ou têm desfazer; rodam sozinhas apenas se o usuário permitir em Ajustes)
+        new("run_chkdsk_scan", ToolKind.Action, RiskLevel.Safe, ToolEffects.None, "Executa chkdsk C: /scan (verificação online, sem reiniciar).", "Verificar o disco C: (CHKDSK online)", P()),
+        new("set_power_plan", ToolKind.Action, RiskLevel.Safe, ToolEffects.None, "Troca o plano de energia (o anterior fica guardado para desfazer).", "Trocar o plano de energia",
+            P(("plan", Enum("Plano", "balanced", "high", "ultimate"))), ChangesSystem: true, Reversible: true),
 
-        // ---- arriscadas (sempre pedem aprovação)
-        new("rollback_gpu_driver", ToolKind.Risky, "Volta o driver de vídeo para a versão anterior guardada neste PC.", "Voltar o driver de vídeo para a versão anterior", P()),
-        new("install_gpu_driver_version", ToolKind.Risky, "Instala uma versão específica do driver de vídeo (id vindo de list_gpu_driver_versions; só ids instaláveis).", "Instalar outra versão do driver de vídeo", P(("version_id", Str("Id da versão.")))),
-        new("remove_gpu_driver_ddu", ToolKind.Risky, "Remoção completa do driver de vídeo com DDU: reinicia no Modo Seguro, limpa e volta ao Windows normal. O PC reinicia.", "Remover o driver de vídeo por completo (DDU)",
-            P(("afterwards", Enum("O que instalar depois", "none", "installLatest"))), RequiresReboot: true),
-        new("schedule_memory_test", ToolKind.Risky, "Agenda o Diagnóstico de Memória do Windows e reinicia o PC (o teste leva 10–30 min). O resultado volta para você depois do boot.", "Testar a memória RAM (reinicia o PC)", P(), RequiresReboot: true),
-        new("schedule_chkdsk_repair", ToolKind.Risky, "Marca o disco C: para reparo (chkdsk /f) no próximo boot. Não reinicia sozinho.", "Agendar reparo do disco C: no próximo boot", P()),
-        new("disable_startup_item", ToolKind.Risky, "Desativa um programa da inicialização (id vindo de list_startup_items). Não apaga nada.", "Desativar um programa da inicialização", P(("item_id", Str("Id do item.")))),
-        new("reset_network_stack", ToolKind.Risky, "Redefine o Winsock e a pilha TCP/IP (netsh winsock reset / netsh int ip reset). Exige reiniciar; sem desfazer.", "Redefinir a pilha de rede", P()),
-        new("restart_computer", ToolKind.Risky, "Reinicia o PC em 60 segundos. Depois do boot, você recebe um relatório (teste de memória, chkdsk, limpeza de driver).", "Reiniciar o PC", P(("reason", Str("Motivo do reinício."))), RequiresReboot: true),
-        new("undo_action", ToolKind.Risky, "Desfaz uma ação registrada no histórico (id vindo de get_action_history).", "Desfazer uma ação anterior", P(("action_id", Str("Id da ação.")))),
+        // ---- moderadas (sempre pedem aprovação)
+        new("run_sfc", ToolKind.Action, RiskLevel.Moderate, ToolEffects.SystemChange, "Executa sfc /scannow (verifica e repara arquivos do Windows; leva até ~15 min). Sem desfazer.", "Verificar e reparar arquivos do Windows (SFC)", P(), ChangesSystem: true),
+        new("run_dism_restorehealth", ToolKind.Action, RiskLevel.Moderate, ToolEffects.SystemChange, "Executa DISM /Online /Cleanup-Image /RestoreHealth (repara a imagem do Windows; usa a internet; leva até ~20 min). Sem desfazer.", "Reparar a imagem do Windows (DISM)", P(), ChangesSystem: true),
+        new("clear_temp_files", ToolKind.Action, RiskLevel.Moderate, ToolEffects.DataLoss, "Apaga arquivos temporários com mais de 1 dia (pasta TEMP do usuário e do Windows). Arquivos em uso são pulados. Não dá para desfazer.", "Apagar arquivos temporários", P(), ChangesSystem: true),
+        new("disable_startup_item", ToolKind.Action, RiskLevel.Moderate, ToolEffects.None, "Desativa um programa da inicialização (id vindo de list_startup_items). Não apaga nada; dá para desfazer.", "Desativar um programa da inicialização",
+            P(("item_id", Str("Id do item.", 400, ToolArgs.Base64UrlId()))), ChangesSystem: true, Reversible: true),
+        new("undo_action", ToolKind.Action, RiskLevel.Moderate, ToolEffects.None, "Desfaz uma ação registrada no histórico (id vindo de get_action_history). Desfazer troca de driver ou DNS é crítico.", "Desfazer uma ação anterior",
+            P(("action_id", Str("Id da ação.", 12, ToolArgs.ActionId()))), ChangesSystem: true),
+
+        // ---- críticas (aprovação + ponto de restauração; sem ponto, só com consentimento explícito)
+        new("rollback_gpu_driver", ToolKind.Action, RiskLevel.Critical, ToolEffects.DriverChange, "Volta o driver de vídeo para a versão anterior guardada neste PC.", "Voltar o driver de vídeo para a versão anterior", P(), ChangesSystem: true, Reversible: true),
+        new("install_gpu_driver_version", ToolKind.Action, RiskLevel.Critical, ToolEffects.DriverChange, "Instala uma versão específica do driver de vídeo (id vindo de list_gpu_driver_versions; só ids instaláveis).", "Instalar outra versão do driver de vídeo",
+            P(("version_id", Str("Id da versão.", 120, ToolArgs.DriverVersionId()))), ChangesSystem: true, Reversible: true),
+        new("remove_gpu_driver_ddu", ToolKind.Action, RiskLevel.Critical, ToolEffects.DriverChange | ToolEffects.Reboot, "Remoção completa do driver de vídeo com DDU: reinicia no Modo Seguro, limpa e volta ao Windows normal. O PC reinicia.", "Remover o driver de vídeo por completo (DDU)",
+            P(("afterwards", Enum("O que instalar depois", "none", "installLatest"))), RequiresReboot: true, ChangesSystem: true),
+        new("schedule_memory_test", ToolKind.Action, RiskLevel.Critical, ToolEffects.Reboot, "Agenda o Diagnóstico de Memória do Windows e reinicia o PC (o teste leva 10–30 min). O resultado volta para você depois do boot.", "Testar a memória RAM (reinicia o PC)", P(), RequiresReboot: true),
+        new("schedule_chkdsk_repair", ToolKind.Action, RiskLevel.Critical, ToolEffects.SystemChange | ToolEffects.Reboot, "Marca o disco C: para reparo (chkdsk /f) no próximo boot. Não reinicia sozinho. Não dá para desmarcar.", "Agendar reparo do disco C: no próximo boot", P(), ChangesSystem: true),
+        new("reset_network_stack", ToolKind.Action, RiskLevel.Critical, ToolEffects.NetworkOutage | ToolEffects.SystemChange, "Redefine o Winsock e a pilha TCP/IP (netsh winsock reset / netsh int ip reset). Pode deixar o PC sem rede até reiniciar; sem desfazer.", "Redefinir a pilha de rede", P(), ChangesSystem: true),
+        new("restart_computer", ToolKind.Action, RiskLevel.Critical, ToolEffects.Reboot, "Reinicia o PC em 60 segundos. Depois do boot, você recebe um relatório (teste de memória, chkdsk, limpeza de driver).", "Reiniciar o PC", P(("reason", Str("Motivo do reinício.", 300))), RequiresReboot: true),
 
         // ---- pessoa
-        new("request_manual_action", ToolKind.Manual,
-            "Pede ao usuário uma ação física ou manual (ex.: testar um pente de RAM por vez, reencaixar a placa de vídeo, limpar a poeira, atualizar a BIOS). Pausa até a pessoa responder: done, cant ou skipped + observação.",
-            "Ação manual", P(("title", Str("Título curto.")), ("steps", StrArray("Passos numerados, simples.")), ("reason", Str("Por que isso é necessário.")), ("safety", Str("Aviso de segurança (ex.: desligue da tomada antes de abrir o gabinete).")))),
-        new("finish", ToolKind.Finish, "Encerra a correção com o resumo final. Chame sempre ao terminar.", "Resumo final",
-            P(("summary_markdown", Str("Resumo em Markdown pt-BR: o que foi feito, o que foi encontrado e o resultado.")), ("fixed", new { type = "boolean", description = "true se o problema provavelmente foi resolvido." }), ("next_steps", StrArray("Próximos passos recomendados.")))),
+        new("request_manual_action", ToolKind.Manual, RiskLevel.Info, ToolEffects.None,
+            "Pede ao usuário uma ação física ou manual de interface gráfica (ex.: testar um pente de RAM por vez, reencaixar a placa de vídeo, limpar a poeira, atualizar a BIOS pelo utilitário do fabricante). NUNCA peça para digitar comandos (terminal, PowerShell, registro). Pausa até a pessoa responder: done, cant ou skipped + observação.",
+            "Ação manual", P(("title", Str("Título curto.", 120)), ("steps", ToolProp.StrArray("Passos numerados, simples.", 15, 400)), ("reason", Str("Por que isso é necessário.", 600)), ("safety", Str("Aviso de segurança (ex.: desligue da tomada antes de abrir o gabinete).", 400)))),
+        new("finish", ToolKind.Finish, RiskLevel.Info, ToolEffects.None, "Encerra a correção com o resumo final. Chame sempre ao terminar.", "Resumo final",
+            P(("summary_markdown", Str("Resumo em Markdown pt-BR: o que foi feito, o que foi encontrado e o resultado.", 8000)), ("fixed", ToolProp.Bool("true se o problema provavelmente foi resolvido.")), ("next_steps", ToolProp.StrArray("Próximos passos recomendados.", 10, 300)))),
     };
 
     public static ToolDef? Find(string name) => All.FirstOrDefault(t => t.Name == name);
@@ -97,10 +109,14 @@ public sealed class FixTools
     public static Dictionary<string, JsonElement> Schema(ToolDef t) => new()
     {
         ["type"] = JsonSerializer.SerializeToElement("object"),
-        ["properties"] = JsonSerializer.SerializeToElement(t.Properties),
+        ["properties"] = JsonSerializer.SerializeToElement(t.Properties.ToDictionary(kv => kv.Key, kv => kv.Value.ToSchema())),
         ["required"] = JsonSerializer.SerializeToElement(t.Properties.Keys.ToArray()),
         ["additionalProperties"] = JsonSerializer.SerializeToElement(false),
     };
+
+    /// <summary>Ações cujo desfazer troca driver ou rede: desfazer também é crítico.</summary>
+    internal static bool IsCriticalUndoTarget(string action) =>
+        action.StartsWith("gpu.", StringComparison.Ordinal) || action.StartsWith("net.", StringComparison.Ordinal);
 
     // ================================================================== execução
 
@@ -131,8 +147,9 @@ public sealed class FixTools
     private static string S(JsonElement input, string name) =>
         input.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()!.Trim() : throw new ToolInputException($"Parâmetro \"{name}\" ausente.");
 
-    private static int I(JsonElement input, string name, int min, int max) =>
-        input.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var i) ? Math.Clamp(i, min, max) : throw new ToolInputException($"Parâmetro \"{name}\" ausente.");
+    // Faixas já conferidas por ToolArgs.Validate; aqui só lê.
+    private static int I(JsonElement input, string name) =>
+        input.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var i) ? i : throw new ToolInputException($"Parâmetro \"{name}\" ausente.");
 
     private static string J(object o) => JsonSerializer.Serialize(o, o.GetType(), new JsonSerializerOptions(Json.Options) { WriteIndented = true });
 
@@ -141,6 +158,10 @@ public sealed class FixTools
     /// <summary>Executa a ferramenta. Retorna o texto do tool_result; exceções viram is_error.</summary>
     public async Task<string> ExecuteAsync(string name, JsonElement input, CancellationToken ct)
     {
+        // Defesa em profundidade: o FixService já validou, mas nenhuma ferramenta roda com entrada fora da spec.
+        var def = Find(name) ?? throw new ToolInputException("Ferramenta desconhecida: " + name);
+        if (def.Kind != ToolKind.Action) throw new ToolInputException("Esta ferramenta não é executada pelo serviço.");
+        ToolArgs.Validate(def, input);
         switch (name)
         {
             case "get_system_info":
@@ -154,7 +175,7 @@ public sealed class FixTools
 
             case "get_recent_crashes":
             {
-                var list = await Task.Run(() => _crashes.List(I(input, "days", 1, 90)), ct).ConfigureAwait(false);
+                var list = await Task.Run(() => _crashes.List(I(input, "days")), ct).ConfigureAwait(false);
                 return J(list.Take(40).Select(c => new { c.Id, c.Time, c.Kind, c.Title, c.Code, c.Module }));
             }
 
@@ -170,8 +191,8 @@ public sealed class FixTools
 
             case "read_event_log":
                 return ReadEventLog(S(input, "log"), input.TryGetProperty("event_ids", out var ids) && ids.ValueKind == JsonValueKind.Array
-                    ? ids.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.Number).Select(e => e.GetInt32()).Take(20).ToList() : new List<int>(),
-                    I(input, "hours_back", 1, 720), I(input, "max_events", 1, 50));
+                    ? ids.EnumerateArray().Select(e => e.GetInt32()).ToList() : new List<int>(),
+                    I(input, "hours_back"), I(input, "max_events"));
 
             case "get_disk_health":
                 return J(await Task.Run(_health.Disks, ct).ConfigureAwait(false));
@@ -303,8 +324,45 @@ public sealed class FixTools
         }
     }
 
-    /// <summary>Ferramentas que alteram o sistema (para o ponto de restauração antes da primeira).</summary>
-    public static bool ChangesSystem(ToolDef t) => t.Kind is ToolKind.Safe or ToolKind.Risky && t.Name is not ("run_chkdsk_scan" or "restart_computer");
+    /// <summary>
+    /// Risco efetivo desta chamada. Igual ao do catálogo, exceto undo_action, que herda o risco do que vai desfazer
+    /// (desfazer troca de driver ou DNS é crítico). Nunca é MENOR que o do catálogo.
+    /// </summary>
+    public RiskLevel EffectiveRisk(ToolDef def, JsonElement input)
+    {
+        if (def.Name != "undo_action") return def.Risk;
+        var id = input.TryGetProperty("action_id", out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        var target = id == null ? null : _actions.Find(id);
+        // Sem achar a ação, trata como crítica (pior caso).
+        return target == null || IsCriticalUndoTarget(target.Action) ? RiskLevel.Critical : def.Risk;
+    }
+
+    /// <summary>
+    /// Cancela o que uma ferramenta deixou agendado para o próximo boot (correção cancelada antes do reinício):
+    /// reinício pendente, teste de memória e limpeza com DDU. Retorna o que foi desfeito.
+    /// </summary>
+    public async Task<string?> CancelScheduledAsync(string toolName, CancellationToken ct)
+    {
+        switch (toolName)
+        {
+            case "restart_computer":
+                return await GpuDriverService.AbortRestartAsync(ct).ConfigureAwait(false)
+                    ? "Reinício agendado cancelado." : "Não havia reinício pendente para cancelar (o PC pode já estar reiniciando).";
+            case "schedule_memory_test":
+            {
+                var aborted = await GpuDriverService.AbortRestartAsync(ct).ConfigureAwait(false);
+                await _health.UnscheduleMemtestAsync(ct).ConfigureAwait(false);
+                return "Teste de memória desagendado" + (aborted ? " e reinício cancelado." : ".");
+            }
+            case "remove_gpu_driver_ddu":
+            {
+                var r = await _gpu.DduCancelAsync("ai", ct).ConfigureAwait(false);
+                return r.Message;
+            }
+            default:
+                return null;
+        }
+    }
 
     private static void RequireAdmin()
     {

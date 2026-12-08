@@ -49,9 +49,9 @@ public sealed class SettingsStoreTests : IDisposable
     public void AiKeyIsEncryptedAndNeverReturned()
     {
         var store = new SettingsStore(_dir);
-        var s = store.Apply(J("{\"aiKey\":\"sk-ant-test-123\"}"));
+        var s = store.Apply(J("{\"aiKey\":\"sk-ant-test-0123456789abcdef\"}"));
         Assert.True(s.AiKeySet);
-        Assert.Equal("sk-ant-test-123", store.GetAiKey());
+        Assert.Equal("sk-ant-test-0123456789abcdef", store.GetAiKey());
         var bytes = File.ReadAllBytes(Path.Combine(_dir, "aikey.bin"));
         Assert.DoesNotContain("sk-ant", System.Text.Encoding.UTF8.GetString(bytes));
         Assert.DoesNotContain("sk-ant", File.ReadAllText(Path.Combine(_dir, "settings.json")));
@@ -102,10 +102,10 @@ public sealed class SettingsStoreTests : IDisposable
     public void NonStringAiKeyIsRejectedAndDoesNotDeleteSavedKey()
     {
         var store = new SettingsStore(_dir);
-        store.Apply(J("{\"aiKey\":\"sk-ant-test-123\"}"));
+        store.Apply(J("{\"aiKey\":\"sk-ant-test-0123456789abcdef\"}"));
         var ex = Assert.Throws<ServiceException>(() => store.Apply(J("{\"aiKey\":123}")));
         Assert.Equal("invalid_params", ex.Code);
-        Assert.Equal("sk-ant-test-123", store.GetAiKey());
+        Assert.Equal("sk-ant-test-0123456789abcdef", store.GetAiKey());
     }
 
     [Fact]

@@ -1,6 +1,36 @@
 // Estado das execuções de "Corrigir com IA" (fix.*). O serviço manda o FixRun completo em cada
 // `fix.update`; aqui só decidimos qual cópia é a mais nova e derivamos o que a UI precisa.
-import type { FixRun, FixStatus, FixStep } from '../types';
+import type { FixRisk, FixRun, FixStatus, FixStep } from '../types';
+
+export interface RiskInfo {
+  label: string;
+  level: 'good' | 'warning' | 'critical' | 'neutral';
+  /** texto da caixa de aprovação */
+  approval: string;
+}
+
+/**
+ * Rótulo, cor e texto de aprovação por nível de risco. O nível vem SEMPRE do serviço (catálogo das
+ * ferramentas); sem nível conhecido, a UI trata como crítico.
+ */
+export function riskInfo(risk: FixRisk | undefined): RiskInfo {
+  switch (risk) {
+    case 'info':
+      return { label: 'Leitura', level: 'neutral', approval: 'Esta ação só lê informações do seu PC.' };
+    case 'safe':
+      return { label: 'Segura', level: 'good', approval: 'Esta ação só verifica ou pode ser desfeita depois pelo histórico de ações.' };
+    case 'moderate':
+      return { label: 'Moderada', level: 'warning', approval: 'Esta ação altera o seu PC e pode não ter como desfazer.' };
+    case 'risky':
+      return { label: 'Arriscada', level: 'warning', approval: 'Esta ação altera o seu PC e precisa da sua permissão.' };
+    default:
+      return {
+        label: 'Crítica',
+        level: 'critical',
+        approval: 'Ação crítica: pode trocar drivers, deixar o PC sem rede ou reiniciar. Salve o que estiver aberto antes de permitir.',
+      };
+  }
+}
 
 export const TERMINAL: ReadonlySet<FixStatus> = new Set(['done', 'failed', 'cancelled']);
 

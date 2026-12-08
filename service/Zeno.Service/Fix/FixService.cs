@@ -28,8 +28,13 @@ public sealed class FixStep
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Detail { get; set; }
 
+    /// <summary>info | safe | moderate | critical (do catálogo do serviço; "risky" em execuções antigas).</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Risk { get; set; }
+
+    /// <summary>Preenchido quando uma ação crítica está parada porque não há ponto de restauração: o app pede consentimento explícito.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RecoveryWarning { get; set; }
 
     public required string State { get; set; }
 
@@ -61,7 +66,11 @@ internal sealed class FixState
 
     public int ToolCalls { get; set; }
     public long ActiveMs { get; set; }
-    public bool RestorePointDone { get; set; }
+
+    /// <summary>Ponto de restauração desta execução (só "Created"/"RecentExists" contam como recuperação).</summary>
+    public RecoveryStatus Recovery { get; set; }
+
+    public string? RecoveryMessage { get; set; }
     public int CallsAfterLimit { get; set; }
 }
 
@@ -81,6 +90,21 @@ internal sealed class PendingTool
 
     /// <summary>Agendado e aguardando o PC reiniciar (hora do boot no momento do agendamento, UTC).</summary>
     public DateTime? AwaitBootAfter { get; set; }
+
+    /// <summary>Risco efetivo, calculado pelo serviço quando a IA pediu a ação (nunca vem da IA).</summary>
+    public RiskLevel Risk { get; set; } = RiskLevel.Critical;
+
+    /// <summary>Hora em que a execução começou. Gravado ANTES de executar: se o serviço cair no meio, a ação não é repetida.</summary>
+    public DateTime? StartedAt { get; set; }
+
+    /// <summary>Já tentou (de novo) criar o ponto de restauração para esta ação.</summary>
+    public bool RecoveryRetried { get; set; }
+
+    /// <summary>Ação crítica parada por falta de ponto de restauração, aguardando consentimento explícito.</summary>
+    public bool NeedsRecoveryConsent { get; set; }
+
+    /// <summary>A pessoa consentiu explicitamente em executar SEM ponto de restauração.</summary>
+    public bool ConsentWithoutRecovery { get; set; }
 }
 
 /// <summary>
@@ -232,17 +256,40 @@ public sealed class FixService
         return new { runId };
     }
 
-    public object Approve(string runId, string actionId, bool approved)
+    /// <param name="withoutRestorePoint">
+    /// Consentimento explícito para executar uma ação crítica SEM ponto de restauração. Só vale quando o serviço pediu
+    /// esse consentimento (a criação falhou); aprovar sem ele nesse estado é recusado.
+    /// </param>
+    public object Approve(string runId, string actionId, bool approved, bool withoutRestorePoint = false)
     {
         var s = Load(runId) ?? throw new ServiceException("not_found", "Execução não encontrada.");
+        if (IsFinal(s.Run.Status)) throw new ServiceException("already_decided", "Esta correção já terminou.");
         var p = s.Pending.FirstOrDefault(x => x.Id == actionId) ?? throw new ServiceException("not_found", "Ação não encontrada ou já decidida.");
         var def = FixTools.Find(p.Name);
         if (def?.Kind == ToolKind.Manual) throw new ServiceException("invalid_params", "Use fix.manualDone para ações manuais.");
-        if (p.Approved != null) throw new ServiceException("already_decided", "Essa ação já foi decidida.");
-        p.Approved = approved;
+        ApplyDecision(p, approved, withoutRestorePoint);
         Save(s, emit: false);
         Kick(runId);
         return new { ok = true };
+    }
+
+    /// <summary>Regras da decisão (testáveis sem banco).</summary>
+    internal static void ApplyDecision(PendingTool p, bool approved, bool withoutRestorePoint)
+    {
+        if (p.Result != null || p.StartedAt != null) throw new ServiceException("already_decided", "Essa ação já foi executada ou respondida.");
+        if (p.NeedsRecoveryConsent)
+        {
+            if (approved && !withoutRestorePoint)
+                throw new ServiceException("consent_required",
+                    "Não há ponto de restauração. Para continuar mesmo assim, confirme explicitamente que aceita executar sem recuperação.");
+            p.NeedsRecoveryConsent = false;
+            if (approved) p.ConsentWithoutRecovery = true;
+            else p.Approved = false;
+            return;
+        }
+        if (p.Approved != null) throw new ServiceException("already_decided", "Essa ação já foi decidida.");
+        if (withoutRestorePoint) throw new ServiceException("invalid_params", "Esta ação não está aguardando consentimento sem ponto de restauração.");
+        p.Approved = approved;
     }
 
     public object ManualDone(string runId, string actionId, string result, string? note)
@@ -280,7 +327,22 @@ public sealed class FixService
             {
                 var s = Load(runId);
                 if (s == null || IsFinal(s.Run.Status)) return;
-                Finish(s, "cancelled", s.Run.Summary ?? "Correção interrompida pelo usuário.");
+                // Ações que deixaram algo para o próximo boot (reinício, teste de memória, DDU): desfaz o agendamento.
+                var notes = new List<string>();
+                foreach (var p in s.Pending.Where(x => x.AwaitBootAfter != null && BootTimeUtc() - x.AwaitBootAfter < TimeSpan.FromMinutes(1)))
+                {
+                    try
+                    {
+                        if (await _tools.CancelScheduledAsync(p.Name, CancellationToken.None).ConfigureAwait(false) is { } m) notes.Add(m);
+                    }
+                    catch (Exception ex) when (ex is ServiceException or IOException or UnauthorizedAccessException)
+                    {
+                        Log.Warn($"Cancelar agendamento de {p.Name}: {ex.Message}");
+                        notes.Add($"ATENÇÃO: não foi possível cancelar o que \"{FixTools.Find(p.Name)?.TitlePt ?? p.Name}\" agendou: {ex.Message}");
+                    }
+                }
+                var msg = "Correção interrompida pelo usuário." + (notes.Count > 0 ? "\n\n" + string.Join("\n", notes) : "");
+                Finish(s, "cancelled", msg);
             }
             finally
             {
@@ -368,6 +430,10 @@ public sealed class FixService
 
     private static DateTime BootTimeUtc() => DateTime.UtcNow - TimeSpan.FromMilliseconds(Environment.TickCount64);
 
+    internal const string InterruptedResult =
+        "A execução desta ação foi INTERROMPIDA (o Zeno foi fechado ou reiniciado no meio). O resultado é desconhecido e ela NÃO foi repetida. " +
+        "Verifique o estado com as ferramentas de leitura antes de decidir; não repita sem necessidade.";
+
     /// <summary>Processa os tool_use pendentes em ordem. Retorna true se precisa esperar o usuário (ou o reinício).</summary>
     private async Task<bool> ProcessPendingAsync(FixState s, CancellationToken ct)
     {
@@ -402,6 +468,20 @@ public sealed class FixService
                 continue;
             }
 
+            // Começou e não terminou: o serviço caiu ou o PC desligou no meio. NUNCA repete sozinho.
+            if (p.StartedAt != null)
+            {
+                p.Result = InterruptedResult;
+                p.IsError = true;
+                if (step != null)
+                {
+                    step.State = "failed";
+                    step.Output = "Interrompida: o Zeno foi fechado ou reiniciado durante a execução. Ela NÃO foi repetida automaticamente; o resultado é desconhecido.";
+                }
+                Save(s);
+                continue;
+            }
+
             if (def.Kind == ToolKind.Finish)
             {
                 var summary = p.Input.TryGetProperty("summary_markdown", out var sm) && sm.ValueKind == JsonValueKind.String ? sm.GetString()! : "";
@@ -429,7 +509,8 @@ public sealed class FixService
                 return true;
             }
 
-            bool needsApproval = def.Kind == ToolKind.Risky || (def.Kind == ToolKind.Safe && !_settings.Get().AiAutoSafeActions);
+            // O risco vem do catálogo (p.Risk calculado pelo serviço), nunca do que a IA escreveu.
+            bool needsApproval = RiskPolicy.RequiresApproval(p.Risk, _settings.Get().AiAutoSafeActions);
             if (s.ToolCalls >= MaxToolCalls)
             {
                 p.Result = $"Limite de {MaxToolCalls} ações por correção atingido. Não chame mais ferramentas: chame finish agora com o resumo.";
@@ -459,30 +540,66 @@ public sealed class FixService
                 }
             }
 
+            // Recuperação: ponto de restauração antes de alterar o sistema; ação crítica sem ponto só com consentimento.
+            var gate = RiskPolicy.Gate(p.Risk, def.ChangesSystem, s.Recovery, p.RecoveryRetried, p.ConsentWithoutRecovery);
+            if (gate == RecoveryGate.CreateRestorePoint)
+            {
+                if (s.Recovery == RecoveryStatus.Failed) p.RecoveryRetried = true;
+                if (step != null) step.State = "running";
+                s.Run.Status = "running";
+                Save(s);
+                var rp = await Task.Run(() => RestorePoint.Create("Zeno - correção automática por IA", 12), ct).ConfigureAwait(false);
+                s.Recovery = rp.Status;
+                s.RecoveryMessage = rp.Message;
+                s.Run.Steps.Insert(step != null && s.Run.Steps.IndexOf(step) is var ix and >= 0 ? ix : s.Run.Steps.Count, new FixStep
+                {
+                    ActionId = "rp-" + p.Id + (p.RecoveryRetried ? "-2" : ""), Time = Iso.Now(), Kind = "action", Tool = "restore_point",
+                    Title = rp.Status switch
+                    {
+                        RecoveryStatus.Created => "Ponto de restauração criado",
+                        RecoveryStatus.RecentExists => "Ponto de restauração recente reaproveitado",
+                        _ => "Ponto de restauração NÃO foi criado",
+                    },
+                    Risk = RiskPolicy.Wire(RiskLevel.Safe), State = rp.Ok ? "ok" : "failed", Output = rp.Message,
+                });
+                Save(s);
+                gate = RiskPolicy.Gate(p.Risk, def.ChangesSystem, s.Recovery, p.RecoveryRetried || !rp.Ok, p.ConsentWithoutRecovery);
+            }
+            if (gate == RecoveryGate.NeedsConsent)
+            {
+                p.NeedsRecoveryConsent = true;
+                if (step != null)
+                {
+                    step.State = "pending_approval";
+                    step.RecoveryWarning = "Não foi possível garantir um ponto de restauração: " + (s.RecoveryMessage ?? "motivo desconhecido.")
+                                           + " Esta é uma ação crítica; sem o ponto, pode não haver como voltar atrás se algo der errado.";
+                }
+                s.Run.Status = "waiting_approval";
+                Save(s);
+                return true;
+            }
+
             // Executa
             s.Run.Status = "running";
-            if (step != null) step.State = "running";
-            Save(s);
+            if (step != null)
+            {
+                step.State = "running";
+                step.RecoveryWarning = null;
+            }
             s.ToolCalls++;
             var sw = System.Diagnostics.Stopwatch.StartNew();
             string output;
             bool ok = true;
             try
             {
-                if (FixTools.ChangesSystem(def) && !s.RestorePointDone)
-                {
-                    s.RestorePointDone = true;
-                    var (rpOk, rpMsg) = await Task.Run(() => RestorePoint.Create("Zeno - correção automática por IA", 12), ct).ConfigureAwait(false);
-                    s.Run.Steps.Insert(s.Run.Steps.IndexOf(step!) is var ix and >= 0 ? ix : s.Run.Steps.Count, new FixStep
-                    {
-                        ActionId = "rp-" + p.Id, Time = Iso.Now(), Kind = "action", Tool = "restore_point", Title = "Ponto de restauração antes da primeira alteração",
-                        Risk = "safe", State = rpOk ? "ok" : "failed", Output = rpMsg,
-                    });
-                    Save(s);
-                }
                 if (def.RequiresReboot) p.AwaitBootAfter = BootTimeUtc();
-                Save(s, emit: false); // marca "aguardando boot" ANTES de executar (o PC pode reiniciar logo)
+                // Marca "iniciada" (e "aguardando boot") ANTES de executar: o PC pode reiniciar logo, e se o serviço cair
+                // no meio a ação não é repetida sem nova decisão.
+                p.StartedAt = DateTime.UtcNow;
+                Save(s);
                 output = await _tools.ExecuteAsync(def.Name, p.Input, ct).ConfigureAwait(false);
+                if (def.ChangesSystem && !RiskPolicy.IsRecoverable(s.Recovery))
+                    output += "\n\n(Executada SEM ponto de restauração: " + (s.RecoveryMessage ?? "não foi criado") + ")";
             }
             catch (ToolInputException ex)
             {
@@ -501,7 +618,7 @@ public sealed class FixService
                 output = "Falhou: " + ex.Message;
             }
             s.ActiveMs += sw.ElapsedMilliseconds;
-            output = AiExplainer.Redact(output);
+            output = Secrets.Redact(AiExplainer.Redact(output));
             if (!ok) p.AwaitBootAfter = null;
             if (p.AwaitBootAfter != null)
             {
@@ -681,15 +798,44 @@ public sealed class FixService
         {
             var input = JsonSerializer.SerializeToElement(tu.Input);
             var def = FixTools.Find(tu.Name);
-            s.Pending.Add(new PendingTool { Id = tu.ID, Name = tu.Name, Input = input });
-            if (def?.Kind == ToolKind.Finish) continue;
+            var pending = new PendingTool { Id = tu.ID, Name = tu.Name, Input = input };
+            s.Pending.Add(pending);
+
+            // Validação rigorosa ANTES de mostrar ao usuário: entrada inválida nunca chega a pedir aprovação nem a executar.
+            string? invalid = null;
+            if (def == null) invalid = "Ferramenta inexistente. Use só as ferramentas listadas.";
+            else
+            {
+                try
+                {
+                    ToolArgs.Validate(def, input);
+                }
+                catch (ToolInputException e)
+                {
+                    invalid = "Parâmetros inválidos: " + e.Message + " A ação NÃO foi executada.";
+                }
+            }
+            if (invalid != null)
+            {
+                pending.Result = invalid;
+                pending.IsError = true;
+                s.Run.Steps.Add(new FixStep
+                {
+                    ActionId = tu.ID, Time = Iso.Now(), Kind = "action", Tool = Proc.Truncate(tu.Name, 60), Title = def?.TitlePt ?? "Ação desconhecida pedida pela IA",
+                    State = "failed", Output = invalid, Risk = def == null ? null : RiskPolicy.Wire(def.Risk),
+                });
+                continue;
+            }
+
+            pending.Risk = _tools.EffectiveRisk(def!, input);
+            if (def!.Kind == ToolKind.Finish) continue;
             string? explanation = input.TryGetProperty(FixTools.ExplanationProp, out var ex) && ex.ValueKind == JsonValueKind.String ? ex.GetString() : null;
             var step = new FixStep
             {
-                ActionId = tu.ID, Time = Iso.Now(), Kind = def?.Kind == ToolKind.Manual ? "manual" : "action", Tool = tu.Name,
-                Title = def?.Kind == ToolKind.Manual && input.TryGetProperty("title", out var tt) && tt.ValueKind == JsonValueKind.String ? tt.GetString()! : def?.TitlePt ?? tu.Name,
-                Detail = def?.Kind == ToolKind.Manual ? ManualDetail(input) : explanation,
-                Risk = def?.Kind == ToolKind.Risky ? "risky" : def?.Kind is ToolKind.Safe or ToolKind.Info ? "safe" : null,
+                ActionId = tu.ID, Time = Iso.Now(), Kind = def.Kind == ToolKind.Manual ? "manual" : "action", Tool = tu.Name,
+                Title = def.Kind == ToolKind.Manual && input.TryGetProperty("title", out var tt) && tt.ValueKind == JsonValueKind.String ? tt.GetString()! : def.TitlePt,
+                Detail = def.Kind == ToolKind.Manual ? ManualDetail(input) : explanation,
+                Risk = def.Kind == ToolKind.Manual ? null : RiskPolicy.Wire(pending.Risk),
                 State = "running",
             };
             s.Run.Steps.Add(step);
@@ -730,9 +876,9 @@ public static class AiErrors
         AnthropicRateLimitException => new ServiceException("ai_rate_limited", "Limite de uso da API Claude atingido. Tente novamente em alguns minutos.", ex),
         AnthropicIOException or HttpRequestException => new ServiceException("ai_network", "Não foi possível conectar à API Claude. Verifique sua conexão com a internet.", ex),
         OperationCanceledException when !ct.IsCancellationRequested => new ServiceException("ai_network", "A API Claude demorou demais para responder. Tente novamente.", ex),
-        Anthropic4xxException => new ServiceException("ai_error", "A API Claude recusou a requisição: " + ex.Message, ex),
+        Anthropic4xxException => new ServiceException("ai_error", "A API Claude recusou a requisição: " + Secrets.Redact(ex.Message), ex),
         AnthropicServiceException => new ServiceException("ai_error", "A API Claude está indisponível no momento. Tente novamente mais tarde.", ex),
-        AnthropicException => new ServiceException("ai_error", "Erro na API Claude: " + ex.Message, ex),
+        AnthropicException => new ServiceException("ai_error", "Erro na API Claude: " + Secrets.Redact(ex.Message), ex),
         _ => null,
     };
 }

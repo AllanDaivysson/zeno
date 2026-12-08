@@ -453,8 +453,41 @@ function DduWizard({ data, onClose }: { data: GpuVersions; onClose: () => void }
   );
 }
 
+/** Limpeza com DDU agendada e ainda não executada: avisa e deixa cancelar (desfaz Modo Seguro e reinício). */
+function PendingDdu({ onChanged }: { onChanged: () => void }) {
+  const { client, toast } = useApp();
+  const [busy, setBusy] = useState(false);
+  const cancel = async (): Promise<void> => {
+    setBusy(true);
+    try {
+      const r = await client.request('gpu.ddu.cancel');
+      toast(r.message ?? (r.ok ? 'Limpeza cancelada.' : 'Não foi possível cancelar a limpeza.'), !r.ok);
+      onChanged();
+    } catch (e) {
+      toast(errorMessage(e), true);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="callout warn mt">
+      <Power size={16} />
+      <div className="grow">
+        <b>Há uma limpeza do driver de vídeo agendada.</b>
+        <div>No próximo reinício o PC entra no Modo Seguro, remove o driver e volta ao Windows normal. Se mudou de ideia, cancele antes de reiniciar.</div>
+        <div className="row" style={{ marginTop: 8 }}>
+          <Btn busy={busy} disabled={busy} onClick={() => void cancel()}>
+            Cancelar limpeza agendada
+          </Btn>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function GpuCard() {
   const versions = useServiceData((c) => c.request('gpu.versions'), []);
+  const dduStatus = useServiceData((c) => c.request('gpu.ddu.status'), []);
   const { systemGpu } = useSystemGpu();
   const [modal, setModal] = useState<'versions' | 'ddu' | null>(null);
   const d = versions.data;
@@ -502,6 +535,7 @@ export function GpuCard() {
         </div>
       ) : null}
       {d?.vendorError ? <p className="u-note">{d.vendorError}</p> : null}
+      {dduStatus.data?.pending ? <PendingDdu onChanged={dduStatus.reload} /> : null}
       {modal === 'versions' && d ? (
         <VersionsModal
           data={d}
@@ -511,7 +545,15 @@ export function GpuCard() {
           }}
         />
       ) : null}
-      {modal === 'ddu' && d ? <DduWizard data={d} onClose={() => setModal(null)} /> : null}
+      {modal === 'ddu' && d ? (
+        <DduWizard
+          data={d}
+          onClose={() => {
+            setModal(null);
+            dduStatus.reload();
+          }}
+        />
+      ) : null}
     </Card>
   );
 }

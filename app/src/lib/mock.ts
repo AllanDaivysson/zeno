@@ -223,7 +223,7 @@ export function createMockHost(): Host {
     autostart: false,
     theme: 'light',
     aiKeySet: false,
-    aiAutoSafeActions: true
+    aiAutoSafeActions: false
   };
   let overlayConfig: OverlayConfig = { ...settings.overlay, rtssRunning: false };
   let overlayActive = false;
@@ -338,6 +338,7 @@ export function createMockHost(): Host {
     actions.unshift({ id: `a${++actionSeq}`, time: nowIso(), origin, action, title, result: 'ok', undoable });
   };
   let dduDownloaded = false;
+  let dduPending = false;
   let dns: DnsProvider | 'dhcp' = 'dhcp';
   const gameItems: GameModeItem[] = [
     { id: 'ultimatePowerPlan', active: false, supported: true, requiresRestart: false, undoable: true, state: 'Plano atual: Alto desempenho' },
@@ -386,12 +387,12 @@ export function createMockHost(): Host {
   const driveRun = async (run: FixRun): Promise<void> => {
     pushStep(run, { actionId: 's1', kind: 'thought', title: 'O erro 0x141 indica que o driver de vídeo travou. Vou conferir os arquivos do sistema e o histórico do driver.', state: 'done' });
     await sleep(1200);
-    pushStep(run, { actionId: 's2', kind: 'action', tool: 'run_sfc', title: 'Verificar arquivos do sistema (sfc /scannow)', risk: 'safe', state: settings.aiAutoSafeActions ? 'running' : 'pending_approval' });
-    run.status = settings.aiAutoSafeActions ? 'running' : 'waiting_approval';
-    if (!settings.aiAutoSafeActions) {
-      event('fix.update', structuredClone(run));
-      return;
-    }
+    // SFC altera arquivos do Windows: risco moderado, sempre pede aprovação (independe de aiAutoSafeActions).
+    pushStep(run, { actionId: 's2', kind: 'action', tool: 'run_sfc', title: 'Verificar e reparar arquivos do Windows (SFC)', detail: 'Verifica e repara arquivos do sistema que possam estar corrompidos.', risk: 'moderate', state: 'pending_approval' });
+    run.status = 'waiting_approval';
+    event('fix.update', structuredClone(run));
+  };
+  const runSfc = async (run: FixRun): Promise<void> => {
     await sleep(2500);
     setStep(run, 's2', { state: 'ok', output: 'A Proteção de Recursos do Windows não encontrou violações de integridade.' });
     logAction('ai', 'run_sfc', 'IA: verificou os arquivos do sistema (sfc)', false);
@@ -400,7 +401,7 @@ export function createMockHost(): Host {
   const askRollback = async (run: FixRun): Promise<void> => {
     await sleep(800);
     run.status = 'waiting_approval';
-    pushStep(run, { actionId: 's3', kind: 'action', tool: 'gpu_install_version', title: 'Reinstalar o driver AMD 25.9.1 (versão anterior, estava estável)', detail: 'Cria um ponto de restauração antes. A tela pode piscar durante a instalação.', risk: 'risky', state: 'pending_approval' });
+    pushStep(run, { actionId: 's3', kind: 'action', tool: 'gpu_install_version', title: 'Reinstalar o driver AMD 25.9.1 (versão anterior, estava estável)', detail: 'Cria um ponto de restauração antes. A tela pode piscar durante a instalação.', risk: 'critical', state: 'pending_approval' });
   };
 
   type Handler = (params: never) => Promise<unknown> | unknown;
@@ -498,7 +499,7 @@ export function createMockHost(): Host {
       logAction('user', 'gpu.installVersion', `Instalou o driver de vídeo ${p.id.split(':')[1] ?? p.id}`);
       return { ok: true, rebootRequired: true, message: 'Driver instalado. Reinicie o PC para concluir.' };
     },
-    'gpu.ddu.status': () => ({ downloaded: dduDownloaded, version: dduDownloaded ? '18.1.3.5' : null, path: dduDownloaded ? 'C:\\ProgramData\\Zeno\\ddu\\Display Driver Uninstaller.exe' : null }),
+    'gpu.ddu.status': () => ({ pending: dduPending, downloaded: dduDownloaded, version: dduDownloaded ? '18.1.3.5' : null, path: dduDownloaded ? 'C:\\ProgramData\\Zeno\\ddu\\Display Driver Uninstaller.exe' : null }),
     'gpu.ddu.prepare': async () => {
       await progress([['download', 'Baixando o DDU do site oficial…'], ['verify', 'Conferindo a assinatura digital…']], 3000);
       dduDownloaded = true;
@@ -506,7 +507,14 @@ export function createMockHost(): Host {
     },
     'gpu.ddu.run': (p: Methods['gpu.ddu.run']['params']) => {
       logAction('user', 'gpu.ddu.run', `Agendou a remoção limpa do driver ${p.vendor.toUpperCase()} (DDU) no Modo Seguro`, false);
+      dduPending = !p.restartNow;
       return { ok: true, message: p.restartNow ? 'O PC vai reiniciar no Modo Seguro.' : 'Tudo pronto. A remoção roda no próximo reinício.' };
+    },
+    'gpu.ddu.cancel': () => {
+      if (!dduPending) return { ok: true, message: 'Não há limpeza do driver agendada.' };
+      dduPending = false;
+      logAction('user', 'gpu.ddu.cancel', 'Cancelou a limpeza do driver de vídeo agendada', false);
+      return { ok: true, message: 'Limpeza cancelada: o PC não vai entrar no Modo Seguro.' };
     },
     'system.restart': () => ({ ok: true, message: 'Mock: o PC reiniciaria agora.' }),
     'fix.start': (p: Methods['fix.start']['params']) => {
@@ -526,10 +534,13 @@ export function createMockHost(): Host {
         return { ok: true };
       }
       setStep(run, p.actionId, { state: 'running' });
+      if (p.actionId === 's2') {
+        void runSfc(run);
+        return { ok: true };
+      }
       void (async () => {
         await sleep(2500);
-        setStep(run, p.actionId, { state: 'ok', output: p.actionId === 's2' ? 'Nenhuma violação de integridade.' : 'Driver 25.9.1 reinstalado.' });
-        if (p.actionId === 's2') return askRollback(run);
+        setStep(run, p.actionId, { state: 'ok', output: 'Driver 25.9.1 reinstalado.' });
         logAction('ai', 'gpu_install_version', 'IA: reinstalou o driver de vídeo 25.9.1');
         run.status = 'waiting_manual';
         pushStep(run, { actionId: 's4', kind: 'manual', title: 'Teste com um pente de RAM por vez', detail: 'Desligue o PC, tire um dos pentes e jogue por 30 minutos. Depois troque.', state: 'waiting_user' });

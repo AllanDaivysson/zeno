@@ -125,6 +125,11 @@ public sealed class ActionLog
         return list;
     }
 
+    public ActionRecord? Find(string id) => List(int.MaxValue).FirstOrDefault(a => a.Id == id);
+
+    /// <summary>Há desfazer registrado para este tipo de ação?</summary>
+    public bool HasUndo(string action) => _undo.ContainsKey(action);
+
     public async Task<object> UndoAsync(string id, string origin, CancellationToken ct)
     {
         await _undoGate.WaitAsync(ct).ConfigureAwait(false);
@@ -151,7 +156,18 @@ public sealed class ActionLog
                 throw new ServiceException("not_undoable", "Esta ação não pode ser desfeita automaticamente.");
 
             using var doc = JsonDocument.Parse(undoJson);
-            var msg = await handler(doc.RootElement.Clone(), ct).ConfigureAwait(false);
+            string msg;
+            try
+            {
+                msg = await handler(doc.RootElement.Clone(), ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // Falha ao desfazer também fica no histórico (a ação original continua marcada como desfazível).
+                var failId = Begin(origin, "undo", "Desfazer (falhou): " + title, new { id }, null);
+                Complete(failId, "Falhou: " + ex.Message);
+                throw;
+            }
             using (var c = Open())
             using (var cmd = c.CreateCommand())
             {

@@ -20,7 +20,10 @@ public sealed record GpuVersions(GpuIdentity Gpu, IReadOnlyList<GpuDriverVersion
 
 public sealed record GpuInstallResult(bool Ok, bool RebootRequired, string Message);
 
-public sealed record DduStatus(bool Downloaded, string? Version, string? Path);
+/// <param name="Pending">Há uma limpeza agendada que ainda não rodou (pode ser cancelada).</param>
+public sealed record DduStatus(bool Downloaded, string? Version, string? Path, bool Pending = false);
+
+public sealed record DduCancelResult(bool Ok, string Message);
 
 /// <summary>Dispositivo de vídeo e os pacotes de driver que servem nele (pnputil /enum-devices /drivers /format xml).</summary>
 public sealed record DisplayDevice(string InstanceId, string Name, string Vendor, string? InstalledInf, IReadOnlyList<LocalDriver> Drivers);
@@ -59,6 +62,7 @@ public sealed partial class GpuDriverService
     private string DduDir => Path.Combine(ToolsDir, "DDU");
     private string DduWorkDir => Path.Combine(_dataDir, "ddu");
     private string PendingPath => Path.Combine(DduWorkDir, "pending.json");
+    private string RanMarkerPath => Path.Combine(DduWorkDir, "ran.txt");
     private static string SystemDir => Environment.GetFolderPath(Environment.SpecialFolder.System);
 
     private void Progress(string stage, double percent, string message) =>
@@ -315,9 +319,9 @@ public sealed partial class GpuDriverService
             if (createRestorePoint)
             {
                 Progress("restore_point", 2, "Criando ponto de restauração do sistema...");
-                var (ok, msg) = await Task.Run(() => RestorePoint.Create("Zeno - antes de trocar o driver de vídeo"), ct).ConfigureAwait(false);
-                Progress("restore_point", 8, msg);
-                if (!ok) return new GpuInstallResult(false, false, msg + " A troca foi cancelada; desmarque o ponto de restauração para continuar mesmo assim.");
+                var rp = await Task.Run(() => RestorePoint.Create("Zeno - antes de trocar o driver de vídeo"), ct).ConfigureAwait(false);
+                Progress("restore_point", 8, rp.Message);
+                if (!rp.Ok) return new GpuInstallResult(false, false, rp.Message + " A troca foi cancelada; desmarque o ponto de restauração para continuar mesmo assim.");
             }
 
             return await _actions.RunAsync(origin, "gpu.installVersion", "Trocar versão do driver de vídeo", new { id }, undo, async () =>
@@ -442,9 +446,10 @@ public sealed partial class GpuDriverService
     public DduStatus DduStatus()
     {
         var exe = FindDduExe();
-        if (exe == null) return new DduStatus(false, null, null);
+        bool pending = File.Exists(PendingPath) && !File.Exists(RanMarkerPath);
+        if (exe == null) return new DduStatus(false, null, null, pending);
         var ver = File.Exists(Path.Combine(DduDir, "version.txt")) ? File.ReadAllText(Path.Combine(DduDir, "version.txt")).Trim() : null;
-        return new DduStatus(true, ver, exe);
+        return new DduStatus(true, ver, exe, pending);
     }
 
     private string? FindDduExe() =>
@@ -575,8 +580,9 @@ public sealed partial class GpuDriverService
             if (createRestorePoint)
             {
                 Progress("restore_point", 5, "Criando ponto de restauração do sistema...");
-                var (ok, msg) = await Task.Run(() => RestorePoint.Create("Zeno - antes da limpeza do driver de vídeo", 12), ct).ConfigureAwait(false);
-                if (!ok) throw new ServiceException("restore_point_failed", msg + " A limpeza foi cancelada.");
+                var rp = await Task.Run(() => RestorePoint.Create("Zeno - antes da limpeza do driver de vídeo", 12), ct).ConfigureAwait(false);
+                if (!rp.Ok) throw new ServiceException("restore_point_failed", rp.Message + " A limpeza foi cancelada.");
+                Progress("restore_point", 10, rp.Message);
             }
 
             // Pacote para reinstalar depois (o DDU apaga os pacotes do DriverStore): exporta antes.
@@ -614,7 +620,7 @@ public sealed partial class GpuDriverService
 
                 // 3) script de pós-boot
                 var script = Path.Combine(DduWorkDir, "zeno-ddu.cmd");
-                var ran = Path.Combine(DduWorkDir, "ran.txt");
+                var ran = RanMarkerPath;
                 if (File.Exists(ran)) File.Delete(ran);
                 File.WriteAllText(script, DduScript.Build(new DduScript.Options(exe, args, ran, Path.Combine(DduWorkDir, "ddu-run.log"), SystemDir)), new UTF8Encoding(false));
 
@@ -625,12 +631,17 @@ public sealed partial class GpuDriverService
                 // 4) Modo Seguro mínimo no próximo boot
                 await Proc.RunCheckedAsync(Path.Combine(SystemDir, "bcdedit.exe"), ["/set", "{current}", "safeboot", "minimal"], TimeSpan.FromSeconds(30), ct, "Configurar o Modo Seguro").ConfigureAwait(false);
             }
-            catch
+            catch (Exception prepError)
             {
-                // Desfaz a preparação: nada de Modo Seguro pendente.
-                await RollbackPreparationAsync(wu).ConfigureAwait(false);
-                File.Delete(PendingPath);
-                _actions.Complete(id, "Falhou na preparação; nada foi alterado.", keepUndo: false);
+                // Desfaz a preparação: nada de Modo Seguro pendente. Se o próprio desfazer falhar, a pessoa PRECISA saber.
+                var problems = await RollbackPreparationAsync(wu).ConfigureAwait(false);
+                TryDelete(PendingPath);
+                var detail = problems.Count == 0
+                    ? "Falhou na preparação; a preparação foi desfeita."
+                    : "Falhou na preparação e o desfazer não foi completo: " + string.Join(" ", problems) + " " + DduScript.ManualExitHelp;
+                _actions.Complete(id, detail, keepUndo: false);
+                if (problems.Count > 0)
+                    throw new ServiceException("ddu_rollback_failed", $"A preparação da limpeza falhou ({prepError.Message}) e não foi possível desfazê-la por completo: {string.Join(" ", problems)} {DduScript.ManualExitHelp}", prepError);
                 throw;
             }
             _actions.Complete(id, "Agendada: o PC reinicia no Modo Seguro, o DDU remove o driver e o PC volta ao Windows normal.");
@@ -638,7 +649,8 @@ public sealed partial class GpuDriverService
             // 6) reinício só com confirmação do app
             if (restartNow) await RestartAsync(10, CancellationToken.None).ConfigureAwait(false);
             Progress("done", 100, restartNow ? "Reiniciando em 10 segundos..." : "Tudo pronto. Reinicie o PC para começar a limpeza.");
-            return new { ok = true, message = restartNow ? "O PC vai reiniciar em 10 segundos no Modo Seguro." : "Tudo pronto. Reinicie o PC para começar a limpeza." };
+            var msg = restartNow ? "O PC vai reiniciar em 10 segundos no Modo Seguro." : "Tudo pronto. Reinicie o PC para começar a limpeza (ou cancele a limpeza agendada).";
+            return new { ok = true, message = msg + " " + DduScript.ManualExitHelp };
         }
         finally
         {
@@ -646,8 +658,13 @@ public sealed partial class GpuDriverService
         }
     }
 
-    private static async Task RollbackPreparationAsync(RegSnap wu)
+    /// <summary>
+    /// Desfaz a preparação do DDU (RunOnce, Modo Seguro no BCD, política do Windows Update).
+    /// Retorna os problemas encontrados (vazio = tudo desfeito). Nunca lança.
+    /// </summary>
+    private static async Task<List<string>> RollbackPreparationAsync(RegSnap wu)
     {
+        var problems = new List<string>();
         try
         {
             using var k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce", true);
@@ -656,14 +673,17 @@ public sealed partial class GpuDriverService
         catch (Exception ex)
         {
             Log.Warn("Rollback RunOnce: " + ex.Message);
+            problems.Add("Não foi possível remover a tarefa de limpeza do próximo login.");
         }
         try
         {
-            await Proc.RunAsync(Path.Combine(SystemDir, "bcdedit.exe"), ["/deletevalue", "{current}", "safeboot"], TimeSpan.FromSeconds(30), CancellationToken.None).ConfigureAwait(false);
+            if (!await ClearSafeBootAsync(CancellationToken.None).ConfigureAwait(false))
+                problems.Add("Não foi possível confirmar que o Modo Seguro foi desmarcado do próximo boot.");
         }
         catch (Exception ex)
         {
             Log.Warn("Rollback BCD: " + ex.Message);
+            problems.Add("Não foi possível desmarcar o Modo Seguro do próximo boot.");
         }
         try
         {
@@ -672,7 +692,92 @@ public sealed partial class GpuDriverService
         catch (Exception ex)
         {
             Log.Warn("Rollback política WU: " + ex.Message);
+            problems.Add("Não foi possível restaurar a política de drivers do Windows Update.");
         }
+        return problems;
+    }
+
+    /// <summary>
+    /// Remove o "safeboot" do BCD e confere. true = não há Modo Seguro pendente.
+    /// bcdedit /deletevalue falha quando o valor não existe; nesse caso confere com /enum (nome do elemento não é traduzido).
+    /// </summary>
+    internal static async Task<bool> ClearSafeBootAsync(CancellationToken ct)
+    {
+        var bcd = Path.Combine(SystemDir, "bcdedit.exe");
+        var del = await Proc.RunAsync(bcd, ["/deletevalue", "{current}", "safeboot"], TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+        if (del.ExitCode == 0) return true;
+        var en = await Proc.RunAsync(bcd, ["/enum", "{current}"], TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+        return en.ExitCode == 0 && !SafeBootListed(en.Output);
+    }
+
+    /// <summary>A saída de "bcdedit /enum {current}" tem o elemento safeboot?</summary>
+    internal static bool SafeBootListed(string bcdeditEnumOutput) =>
+        bcdeditEnumOutput.Split('\n').Any(l => l.TrimStart().StartsWith("safeboot", StringComparison.OrdinalIgnoreCase)
+                                                && !l.TrimStart().StartsWith("safebootalternateshell", StringComparison.OrdinalIgnoreCase));
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Warn("Apagar " + Path.GetFileName(path) + ": " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Cancela uma limpeza com DDU agendada que ainda não rodou: desfaz RunOnce, Modo Seguro e política do WU,
+    /// e cancela o reinício pendente. Comunica claramente qualquer parte que não pôde ser desfeita.
+    /// </summary>
+    public async Task<DduCancelResult> DduCancelAsync(string origin, CancellationToken ct)
+    {
+        if (!File.Exists(PendingPath)) return new DduCancelResult(true, "Não há limpeza do driver agendada.");
+        if (File.Exists(RanMarkerPath)) return new DduCancelResult(false, "A limpeza já foi executada no Modo Seguro; não há o que cancelar. O resultado aparece quando o Zeno abrir no Windows normal.");
+        if (!Native.IsAdministrator()) throw new ServiceException("not_admin", "Cancelar a limpeza exige o Zeno rodando como administrador.");
+        DduPending? p;
+        try
+        {
+            p = JsonSerializer.Deserialize<DduPending>(await File.ReadAllTextAsync(PendingPath, ct).ConfigureAwait(false), Json.Options);
+        }
+        catch (Exception ex) when (ex is JsonException or IOException)
+        {
+            throw new ServiceException("ddu_pending_invalid", "O registro da limpeza agendada está ilegível. " + DduScript.ManualExitHelp, ex);
+        }
+        if (p == null) throw new ServiceException("ddu_pending_invalid", "O registro da limpeza agendada está vazio. " + DduScript.ManualExitHelp);
+
+        var id = _actions.Begin(origin, "gpu.ddu.cancel", "Cancelar a limpeza do driver de vídeo agendada", null, null);
+        bool aborted = await AbortRestartAsync(ct).ConfigureAwait(false);
+        var problems = await RollbackPreparationAsync(p.WuPolicy).ConfigureAwait(false);
+        if (problems.Count == 0)
+        {
+            TryDelete(PendingPath);
+            TryDelete(Path.Combine(DduWorkDir, "zeno-ddu.cmd"));
+            if (p.ExportedDir != null && Directory.Exists(p.ExportedDir))
+            {
+                try
+                {
+                    Directory.Delete(p.ExportedDir, true);
+                }
+                catch (IOException ex)
+                {
+                    Log.Warn("Apagar pacote exportado: " + ex.Message);
+                }
+            }
+        }
+        var msg = problems.Count == 0
+            ? "Limpeza cancelada: o PC não vai entrar no Modo Seguro" + (aborted ? " e o reinício agendado foi cancelado." : ".")
+            : "Cancelamento incompleto: " + string.Join(" ", problems) + " " + DduScript.ManualExitHelp;
+        _actions.Complete(id, msg);
+        return new DduCancelResult(problems.Count == 0, msg);
+    }
+
+    /// <summary>Cancela um reinício agendado (shutdown /a). true = havia um e foi cancelado.</summary>
+    public static async Task<bool> AbortRestartAsync(CancellationToken ct)
+    {
+        var r = await Proc.RunAsync(Path.Combine(SystemDir, "shutdown.exe"), ["/a"], TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+        return r.ExitCode == 0;
     }
 
     public static async Task<object> RestartAsync(int delaySec, CancellationToken ct)
@@ -690,7 +795,25 @@ public sealed partial class GpuDriverService
     public async Task ResumeAfterBootAsync(CancellationToken ct)
     {
         if (!File.Exists(PendingPath)) return;
-        if (GetSystemMetrics(67 /* SM_CLEANBOOT */) != 0) return; // ainda no Modo Seguro
+        if (GetSystemMetrics(67 /* SM_CLEANBOOT */) != 0)
+        {
+            // O Zeno abriu no Modo Seguro: rede de segurança caso o script não rode (ex.: outra conta, script apagado).
+            // Desmarcar o Modo Seguro aqui não atrapalha o DDU (o script faz o mesmo antes dele) e garante que o próximo boot é normal.
+            if (Native.IsAdministrator())
+            {
+                try
+                {
+                    bool cleared = await ClearSafeBootAsync(ct).ConfigureAwait(false);
+                    Log.Warn(cleared ? "Modo Seguro com limpeza pendente: safeboot removido do próximo boot (rede de segurança)."
+                                     : "Modo Seguro com limpeza pendente: NÃO foi possível confirmar a remoção do safeboot. " + DduScript.ManualExitHelp);
+                }
+                catch (Exception ex) when (ex is ServiceException or IOException)
+                {
+                    Log.Warn("Rede de segurança do Modo Seguro falhou: " + ex.Message);
+                }
+            }
+            return;
+        }
         DduPending? p;
         try
         {
@@ -704,18 +827,46 @@ public sealed partial class GpuDriverService
         if (p == null) return;
         await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false); // o app termina de assinar os eventos
 
-        bool ran = File.Exists(Path.Combine(DduWorkDir, "ran.txt"));
+        bool ran = File.Exists(RanMarkerPath);
         var messages = new List<string>();
         bool ok = ran;
         if (!ran)
         {
             // Não chegou a rodar (ex.: ninguém entrou no Windows no Modo Seguro). Garante que não fica preso.
-            await RollbackPreparationAsync(p.WuPolicy).ConfigureAwait(false);
+            var problems = await RollbackPreparationAsync(p.WuPolicy).ConfigureAwait(false);
             messages.Add("A limpeza não chegou a ser executada no Modo Seguro. Nada foi removido; você pode tentar de novo.");
+            if (problems.Count > 0) messages.Add("Atenção: " + string.Join(" ", problems) + " " + DduScript.ManualExitHelp);
         }
         else
         {
-            messages.Add("Driver de vídeo removido pelo DDU.");
+            int? rc = null;
+            try
+            {
+                rc = DduScript.ParseRanMarker(await File.ReadAllTextAsync(RanMarkerPath, ct).ConfigureAwait(false));
+            }
+            catch (IOException ex)
+            {
+                Log.Warn("Marcador do DDU: " + ex.Message);
+            }
+            if (rc is null or 0)
+            {
+                messages.Add("Driver de vídeo removido pelo DDU.");
+            }
+            else
+            {
+                ok = false;
+                messages.Add($"O DDU terminou com o código {rc}: a remoção pode ter ficado incompleta. Veja o log em {Path.Combine(DduWorkDir, "ddu-run.log")}.");
+            }
+            // Confere que não sobrou Modo Seguro no BCD (o script remove; aqui só confirma).
+            try
+            {
+                if (!await ClearSafeBootAsync(ct).ConfigureAwait(false))
+                    messages.Add("Não foi possível confirmar que o Modo Seguro foi desmarcado. " + DduScript.ManualExitHelp);
+            }
+            catch (ServiceException ex)
+            {
+                messages.Add("Não foi possível conferir o Modo Seguro: " + ex.Message);
+            }
             try
             {
                 if (p.ExportedDir != null && Directory.Exists(p.ExportedDir))

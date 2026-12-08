@@ -194,10 +194,10 @@ function AiKey({ s }: { s: Settings }) {
         <div className="setting-text">
           <div className="setting-title">Permitir que a IA execute ações seguras sozinha</div>
           <div className="help">
-            Vale para “Corrigir com IA” em Crashes: verificar arquivos do sistema, verificar o disco, limpar temporários e trocar o plano de energia rodam sem perguntar. Desligado, toda ação pede a sua aprovação. Ações arriscadas sempre pedem.
+            Vale para “Corrigir com IA” em Crashes: só verificar o disco (sem reparar) e trocar o plano de energia, que dá para desfazer, rodam sem perguntar. Vem desligado. Ações moderadas e críticas sempre pedem a sua aprovação.
           </div>
         </div>
-        <Switch label="Permitir que a IA execute ações seguras sozinha" checked={s.aiAutoSafeActions ?? true} disabled={busy} onChange={(aiAutoSafeActions) => void save({ aiAutoSafeActions }, aiAutoSafeActions ? 'A IA pode executar ações seguras sozinha.' : 'A IA vai pedir aprovação para toda ação.')} />
+        <Switch label="Permitir que a IA execute ações seguras sozinha" checked={s.aiAutoSafeActions ?? false} disabled={busy} onChange={(aiAutoSafeActions) => void save({ aiAutoSafeActions }, aiAutoSafeActions ? 'A IA pode executar ações seguras sozinha.' : 'A IA vai pedir aprovação para toda ação.')} />
       </div>
     </Card>
   );

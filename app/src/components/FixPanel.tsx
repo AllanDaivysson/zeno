@@ -3,7 +3,7 @@
 import { Bot, Brain, CheckCircle2, ChevronDown, ChevronRight, CircleStop, Flag, History, ShieldAlert, ShieldCheck, Sparkles, ThumbsDown, ThumbsUp, Wrench } from 'lucide-react';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { errorMessage } from '../lib/client';
-import { isActive, parseManualDetail, pendingSteps, runsForCrash, statusLabel, statusLevel, stepStateLabel } from '../lib/fix';
+import { isActive, parseManualDetail, pendingSteps, riskInfo, runsForCrash, statusLabel, statusLevel, stepStateLabel } from '../lib/fix';
 import * as f from '../lib/format';
 import { listOf } from '../lib/v2';
 import { useApp } from '../state';
@@ -16,7 +16,7 @@ function stepIcon(s: FixStep): ReactNode {
   if (s.kind === 'thought') return <Brain size={16} />;
   if (s.kind === 'manual') return <Wrench size={16} />;
   if (s.kind === 'result') return <Flag size={16} />;
-  return s.risk === 'risky' ? <ShieldAlert size={16} /> : <ShieldCheck size={16} />;
+  return s.risk === 'info' || s.risk === 'safe' ? <ShieldCheck size={16} /> : <ShieldAlert size={16} />;
 }
 
 function stepLevel(s: FixStep): 'good' | 'warning' | 'critical' | 'accent' | 'neutral' {
@@ -51,25 +51,41 @@ function Output({ text }: { text: string }) {
 function ApprovalBox({ run, step }: { run: FixRun; step: FixStep }) {
   const { client, toast } = useApp();
   const [busy, setBusy] = useState<'yes' | 'no' | null>(null);
+  const [accepted, setAccepted] = useState(false);
+  const risk = riskInfo(step.risk);
+  const noRecovery = !!step.recoveryWarning;
   const answer = async (approved: boolean): Promise<void> => {
     setBusy(approved ? 'yes' : 'no');
     try {
-      await client.request('fix.approve', { runId: run.runId, actionId: step.actionId, approved });
+      await client.request('fix.approve', {
+        runId: run.runId,
+        actionId: step.actionId,
+        approved,
+        ...(noRecovery && approved ? { withoutRestorePoint: true } : {}),
+      });
     } catch (e) {
       toast(errorMessage(e), true);
     } finally {
       setBusy(null);
     }
   };
+  const consentId = `consent-${step.actionId}`;
   return (
-    <div className="callout warn approval">
+    <div className={`callout ${noRecovery || risk.level === 'critical' ? 'danger' : 'warn'} approval`}>
       <ShieldAlert size={18} />
       <div className="grow">
-        <b>Esta ação altera o seu PC e precisa da sua permissão.</b>
-        <div>{step.detail || 'A IA não explicou o risco desta ação. Na dúvida, recuse.'}</div>
+        <b>{noRecovery ? 'Sem ponto de restauração: confirme se quer continuar mesmo assim.' : risk.approval}</b>
+        {noRecovery ? <div>{step.recoveryWarning}</div> : null}
+        <div className="help">Por que a IA quer fazer isso: {step.detail || 'a IA não explicou. Na dúvida, recuse.'}</div>
+        {noRecovery ? (
+          <label className="row" htmlFor={consentId} style={{ marginTop: 8, gap: 8, alignItems: 'flex-start' }}>
+            <input id={consentId} type="checkbox" checked={accepted} onChange={(e) => setAccepted(e.target.checked)} />
+            <span>Entendo que, se algo der errado, pode não haver como voltar atrás automaticamente.</span>
+          </label>
+        ) : null}
         <div className="row" style={{ marginTop: 10 }}>
-          <Btn variant="primary" busy={busy === 'yes'} disabled={busy != null} onClick={() => void answer(true)}>
-            <ThumbsUp size={14} /> Permitir
+          <Btn variant="primary" busy={busy === 'yes'} disabled={busy != null || (noRecovery && !accepted)} onClick={() => void answer(true)}>
+            <ThumbsUp size={14} /> {noRecovery ? 'Continuar sem ponto de restauração' : 'Permitir'}
           </Btn>
           <Btn busy={busy === 'no'} disabled={busy != null} onClick={() => void answer(false)}>
             <ThumbsDown size={14} /> Recusar
@@ -145,7 +161,7 @@ function ManualBox({ run, step }: { run: FixRun; step: FixStep }) {
 function StepItem({ run, step }: { run: FixRun; step: FixStep }) {
   const waitingManual = step.kind === 'manual' && step.state === 'waiting_user';
   return (
-    <li className={`tl-item kind-${step.kind}${step.risk === 'risky' ? ' risky' : ''}`}>
+    <li className={`tl-item kind-${step.kind}${step.risk === 'risky' || step.risk === 'moderate' || step.risk === 'critical' ? ' risky' : ''}`}>
       <span className="tl-icon" data-level={stepLevel(step)} aria-hidden="true">
         {stepIcon(step)}
       </span>
@@ -153,7 +169,7 @@ function StepItem({ run, step }: { run: FixRun; step: FixStep }) {
         <div className="tl-top">
           <span className="tl-title">{step.title}</span>
           <span className="tl-meta">
-            {step.kind === 'action' && step.risk ? <Badge level={step.risk === 'risky' ? 'warning' : 'neutral'}>{step.risk === 'risky' ? 'Arriscada' : 'Segura'}</Badge> : null}
+            {step.kind === 'action' && step.risk ? <Badge level={riskInfo(step.risk).level}>{riskInfo(step.risk).label}</Badge> : null}
             {step.kind !== 'thought' ? <Badge level={stepLevel(step)}>{stepStateLabel(step.state)}</Badge> : null}
             <span className="sub">{f.hm(step.time)}</span>
           </span>
@@ -228,15 +244,13 @@ function StartModal({ autoSafe, onClose, onStart }: { autoSafe: boolean; onClose
         <ul>
           <li>Primeiro só lê informações (eventos do Windows, sensores, drivers, saúde do disco).</li>
           {autoSafe ? (
-            <li>
-              Ações seguras rodam sozinhas, como verificar arquivos do sistema (SFC/DISM), verificar o disco sem reparar, limpar arquivos temporários e trocar o plano de energia. Isso pode ser mudado em Ajustes.
-            </li>
+            <li>Ações seguras rodam sozinhas: só verificar o disco sem reparar e trocar o plano de energia (que dá para desfazer). Isso pode ser mudado em Ajustes.</li>
           ) : (
-            <li>Toda ação vai pedir a sua aprovação antes (opção definida em Ajustes).</li>
+            <li>Toda ação que altera o PC vai pedir a sua aprovação antes (opção definida em Ajustes).</li>
           )}
-          <li>Ações arriscadas (trocar driver, agendar reparo do disco, reiniciar…) sempre esperam você clicar em “Permitir”.</li>
-          <li>Se a causa provável for de hardware, a IA pede que você faça algo manualmente e espera sua resposta.</li>
-          <li>Antes da primeira mudança, é criado um ponto de restauração.</li>
+          <li>Ações moderadas (reparar arquivos do Windows, apagar temporários, mexer na inicialização) e críticas (trocar driver, redefinir a rede, reiniciar…) sempre esperam você clicar em “Permitir”.</li>
+          <li>Se a causa provável for de hardware, a IA pede que você faça algo manualmente e espera sua resposta. Ela nunca pede para você digitar comandos.</li>
+          <li>Antes da primeira mudança, o Zeno cria um ponto de restauração. Se não conseguir, ações críticas só continuam com a sua confirmação explícita.</li>
         </ul>
         <div className="callout">
           <Sparkles size={16} />
@@ -347,7 +361,7 @@ export function AiFix({ crash }: { crash: CrashEvent }) {
           </div>
         </div>
       ) : null}
-      {asking ? <StartModal autoSafe={settings.aiAutoSafeActions ?? true} onClose={() => setAsking(false)} onStart={start} /> : null}
+      {asking ? <StartModal autoSafe={settings.aiAutoSafeActions ?? false} onClose={() => setAsking(false)} onStart={start} /> : null}
     </div>
   );
 }

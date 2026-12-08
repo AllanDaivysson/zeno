@@ -23,6 +23,12 @@ public sealed class HealthService
     public HealthService(ActionLog actions)
     {
         _actions = actions;
+        // Desfazer = tirar o agendamento único do Gerenciador de Inicialização (antes do reinício).
+        _actions.RegisterUndo("health.memtest.schedule", async (_, ct) =>
+        {
+            await UnscheduleMemtestAsync(ct).ConfigureAwait(false);
+            return "Teste de memória desagendado.";
+        });
     }
 
     private static T? Get<T>(ManagementBaseObject o, string prop) where T : struct
@@ -142,7 +148,7 @@ public sealed class HealthService
     {
         if (!Native.IsAdministrator()) throw new ServiceException("not_admin", "Agendar o teste de memória exige o Zeno rodando como administrador.");
         var bcd = Proc.SystemExe("bcdedit.exe");
-        return await _actions.RunAsync<object>(origin, "health.memtest.schedule", "Agendar teste de memória no próximo boot", new { restartNow }, null, async () =>
+        return await _actions.RunAsync<object>(origin, "health.memtest.schedule", "Agendar teste de memória no próximo boot", new { restartNow }, new { bootsequence = "{memdiag}" }, async () =>
         {
             await Proc.RunCheckedAsync(bcd, ["/bootsequence", "{memdiag}"], TimeSpan.FromSeconds(30), ct, "Agendar o teste de memória").ConfigureAwait(false);
             if (restartNow) await Gpu.GpuDriverService.RestartAsync(10, ct).ConfigureAwait(false);
@@ -154,6 +160,14 @@ public sealed class HealthService
                     : "Teste de memória agendado para a próxima vez que o PC reiniciar (leva de 10 a 30 minutos).",
             };
         }, _ => restartNow ? "Agendado; reiniciando." : "Agendado para o próximo reinício.").ConfigureAwait(false);
+    }
+
+    /// <summary>Remove o boot único no teste de memória (bcdedit /deletevalue {bootmgr} bootsequence). Sem agendamento, não faz nada.</summary>
+    public async Task UnscheduleMemtestAsync(CancellationToken ct)
+    {
+        if (!Native.IsAdministrator()) throw new ServiceException("not_admin", "Desagendar o teste de memória exige o Zeno rodando como administrador.");
+        // Código != 0 quando não havia agendamento: não é erro.
+        await Proc.RunAsync(Proc.SystemExe("bcdedit.exe"), ["/deletevalue", "{bootmgr}", "bootsequence"], TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
     }
 
     /// <summary>
