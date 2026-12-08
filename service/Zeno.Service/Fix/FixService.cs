@@ -317,7 +317,8 @@ public sealed class FixService
         var p = s.Pending.FirstOrDefault(x => x.Id == actionId && FixTools.Find(x.Name)?.Kind == ToolKind.Manual)
                 ?? throw new ServiceException("not_found", "Ação manual não encontrada ou já respondida.");
         if (p.Result != null) throw new ServiceException("already_decided", "Essa ação já foi respondida.");
-        var n = string.IsNullOrWhiteSpace(note) ? null : Proc.Truncate(note.Trim(), 1000);
+        // Vai para a IA: redige segredos/caminho do perfil caso a pessoa cole algo por engano.
+        var n = string.IsNullOrWhiteSpace(note) ? null : Secrets.Redact(AiExplainer.Redact(Proc.Truncate(note.Trim(), 1000)));
         p.Result = JsonSerializer.Serialize(new { result, note = n });
         var step = s.Run.Steps.FirstOrDefault(x => x.ActionId == actionId);
         if (step != null)
