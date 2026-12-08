@@ -7,6 +7,11 @@ using Zeno.Service.Protocol;
 
 // Zeno.Service — sidecar do app Zeno. Protocolo: JSON Lines em stdin/stdout; log em stderr e %LOCALAPPDATA%\Zeno\logs.
 
+if (args.Contains(GpuSensorProcess.HostArg))
+{
+    return GpuSensorProcess.RunHost();
+}
+
 if (args.Contains("--dump-sensors"))
 {
     Console.OutputEncoding = Encoding.UTF8;

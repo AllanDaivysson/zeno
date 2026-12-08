@@ -11,7 +11,8 @@ namespace Zeno.Service.Hardware;
 /// <summary>
 /// Lê sensores a 1 Hz numa thread dedicada (nunca no loop de stdin), emite o evento "sensors",
 /// grava o histórico (média de 10 s) e dispara alertas de temperatura.
-/// Fonte principal: LibreHardwareMonitorLib (CPU via PawnIO/ring0, GPU AMD via ADL, NVIDIA via NVAPI).
+/// Fonte principal: LibreHardwareMonitorLib (CPU via PawnIO/ring0). A GPU (ADL/NVAPI) é lida num processo filho,
+/// <see cref="GpuSensorProcess"/>, porque falhas de memória no driver de vídeo derrubariam o serviço inteiro.
 /// Fallbacks sem LHM: PerformanceCounter (CPU/disco), GlobalMemoryStatusEx (RAM), NetworkInterface (rede).
 /// </summary>
 public sealed partial class SensorService : IDisposable
@@ -25,6 +26,7 @@ public sealed partial class SensorService : IDisposable
     private readonly ManualResetEventSlim _firstFrame = new(false);
 
     private Computer? _computer;
+    private readonly GpuSensorProcess _gpu = new();
     private volatile SensorFrame? _latest;
     private int? _ramClockMhz;
     private int _baseClockMhz;
@@ -81,6 +83,7 @@ public sealed partial class SensorService : IDisposable
             InitStatic();
             OpenLhm();
             InitFallbacks();
+            _gpu.Start();
         }
         catch (Exception ex)
         {
@@ -152,7 +155,7 @@ public sealed partial class SensorService : IDisposable
             var c = new Computer
             {
                 IsCpuEnabled = true,
-                IsGpuEnabled = true,
+                IsGpuEnabled = false, // ver GpuSensorProcess
                 IsStorageEnabled = true,
                 IsMemoryEnabled = false,
                 IsMotherboardEnabled = false,
@@ -225,7 +228,7 @@ public sealed partial class SensorService : IDisposable
         }
 
         var cpu = ReadCpu(hw.FirstOrDefault(h => h.HardwareType == HardwareType.Cpu));
-        var gpu = ReadGpu(PickGpu(hw));
+        var gpu = _gpu.Current;
         var ram = ReadRam();
         var disks = ReadDisks(hw.Where(h => h.HardwareType == HardwareType.Storage).ToList());
         var net = ReadNet();
@@ -249,7 +252,7 @@ public sealed partial class SensorService : IDisposable
         return "O sensor de temperatura da CPU não respondeu. Atualize o PawnIO (winget upgrade namazso.PawnIO) e reinicie o computador.";
     }
 
-    private static void UpdateHardware(IHardware h)
+    internal static void UpdateHardware(IHardware h)
     {
         try
         {
@@ -262,7 +265,7 @@ public sealed partial class SensorService : IDisposable
         }
     }
 
-    private static IHardware? PickGpu(List<IHardware> hw)
+    internal static IHardware? PickGpu(List<IHardware> hw)
     {
         // Prioriza GPU dedicada (AMD/NVIDIA) sobre a integrada.
         return hw.FirstOrDefault(h => h.HardwareType is HardwareType.GpuAmd or HardwareType.GpuNvidia)
@@ -343,7 +346,7 @@ public sealed partial class SensorService : IDisposable
         }
     }
 
-    private static GpuSensors? ReadGpu(IHardware? gpu)
+    internal static GpuSensors? ReadGpu(IHardware? gpu)
     {
         if (gpu == null) return null;
         double? load = Value(gpu, SensorType.Load, "GPU Core", "D3D 3D");
@@ -515,6 +518,7 @@ public sealed partial class SensorService : IDisposable
     public void Dispose()
     {
         _cts.Cancel();
+        _gpu.Dispose();
         if (_thread.IsAlive && !_thread.Join(3000))
         {
             // A thread ainda está dentro de uma leitura (LHM/WMI lento): fechar o LHM e os contadores agora correria com
