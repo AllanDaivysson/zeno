@@ -21,6 +21,7 @@ import type {
   SystemInfo
 } from '../types';
 import type { Host, Unlisten } from './host';
+import { checkConsent } from './consent';
 
 type Listener<T> = (v: T) => void;
 
@@ -701,6 +702,7 @@ export function createMockHost(): Host {
           return;
         }
         try {
+          checkConsent(req.method, req.params);
           emit({ id: req.id, result: await handler(req.params) });
         } catch (e) {
           const err = e as { code?: string; message?: string };

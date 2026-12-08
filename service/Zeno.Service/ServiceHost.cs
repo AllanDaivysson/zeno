@@ -216,6 +216,7 @@ public sealed class ServiceHost : IDisposable
         r.Register("system.restart", async ctx =>
         {
             var delay = ctx.GetInt("delaySec") ?? 10;
+            if (delay is < 0 or > 600) throw new ServiceException("invalid_params", "delaySec precisa estar entre 0 e 600 segundos.");
             var id = _actions.Begin("user", "system.restart", "Reiniciar o PC", new { delaySec = delay }, null);
             var res = await GpuDriverService.RestartAsync(delay, ctx.Cancellation).ConfigureAwait(false);
             _actions.Complete(id, $"Reinício em {delay} s.");

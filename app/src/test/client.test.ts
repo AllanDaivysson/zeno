@@ -114,7 +114,7 @@ describe('ServiceClient', () => {
 
   it('drivers.install não tem timeout', async () => {
     vi.useFakeTimers();
-    const p = client.request('drivers.install', { updateIds: ['a'], createRestorePoint: true });
+    const p = client.request('drivers.install', { updateIds: ['a'], createRestorePoint: true, confirmed: true });
     await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
     expect(client.pendingCount).toBe(1);
     h.emit({ id: 1, result: { results: [] } });

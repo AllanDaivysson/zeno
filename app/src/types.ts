@@ -233,12 +233,23 @@ export interface DduStatus {
 
 export type DduAfterwards = 'none' | 'installLatest' | 'installVersion';
 
+/** Consentimento explícito exigido pelo serviço (Protocol/Consent.cs) para operações que alteram o sistema. */
+export interface Consent {
+  confirmed: true;
+}
+/** Sem ponto de restauração só com opt-out explícito. */
+export interface RecoveryOptOut {
+  withoutRestorePoint?: true;
+}
+
 export interface DduRunParams {
   vendor: 'amd' | 'nvidia' | 'intel';
   afterwards: DduAfterwards;
   versionId?: string;
   createRestorePoint: boolean;
   restartNow?: boolean;
+  confirmed: true;
+  withoutRestorePoint?: true;
 }
 
 export type FixRisk = 'info' | 'safe' | 'moderate' | 'critical' | 'risky';
@@ -493,7 +504,7 @@ export interface Methods {
   'crashes.explainAi': { params: { id: string }; result: { markdown: string } };
   'drivers.scan': { params: undefined; result: { devices: DriverDevice[]; scannedAt: ISO } };
   'drivers.install': {
-    params: { updateIds: string[]; createRestorePoint: boolean };
+    params: { updateIds: string[]; createRestorePoint: boolean } & Consent & RecoveryOptOut;
     result: { results: DriverInstallResult[] };
   };
   'games.start': { params: undefined; result: { ok: boolean } };
@@ -507,12 +518,12 @@ export interface Methods {
   'app.ping': { params: undefined; result: { version: string } };
   // v2
   'gpu.versions': { params: undefined; result: GpuVersions };
-  'gpu.installVersion': { params: { id: string; createRestorePoint: boolean }; result: GpuInstallResult };
+  'gpu.installVersion': { params: { id: string; createRestorePoint: boolean } & Consent & RecoveryOptOut; result: GpuInstallResult };
   'gpu.ddu.status': { params: undefined; result: DduStatus };
   'gpu.ddu.prepare': { params: undefined; result: DduStatus };
   'gpu.ddu.run': { params: DduRunParams; result: OkMessage };
   'gpu.ddu.cancel': { params: undefined; result: OkMessage };
-  'system.restart': { params: { delaySec: number }; result: OkMessage };
+  'system.restart': { params: { delaySec: number } & Consent; result: OkMessage };
   'fix.start': { params: { crashId: string }; result: { runId: string } };
   'fix.approve': { params: { runId: string; actionId: string; approved: boolean; withoutRestorePoint?: boolean }; result: unknown };
   'fix.manualDone': { params: { runId: string; actionId: string; result: ManualResult; note?: string }; result: unknown };
@@ -521,16 +532,16 @@ export interface Methods {
   /** SPEC: `FixRun[]`; também aceita `{ runs: FixRun[] }` (ver `listOf`). */
   'fix.list': { params: { crashId?: string }; result: FixRun[] | { runs: FixRun[] } };
   'health.disks': { params: undefined; result: DiskHealth[] | { disks: DiskHealth[] } };
-  'health.memtest.schedule': { params: { restartNow?: boolean }; result: OkMessage };
+  'health.memtest.schedule': { params: { restartNow?: boolean } & Consent; result: OkMessage };
   'health.memtest.results': { params: undefined; result: MemtestResults };
   'gamemode.status': { params: undefined; result: GameModeStatus };
-  'gamemode.apply': { params: { items: string[]; closeApps?: string[] }; result: GameModeResult };
+  'gamemode.apply': { params: { items: string[]; closeApps?: string[] } & Consent; result: GameModeResult };
   'gamemode.revert': { params: undefined; result: GameModeResult };
   'startup.list': { params: undefined; result: StartupItem[] | { items: StartupItem[] } };
   'startup.setEnabled': { params: { id: string; enabled: boolean }; result: unknown };
   'net.ping': { params: { targets?: string[] }; result: PingResult[] | { results: PingResult[] } };
   'net.dns.benchmark': { params: undefined; result: DnsBenchmark };
-  'net.dns.set': { params: { provider: DnsProvider | 'auto' }; result: OkMessage };
+  'net.dns.set': { params: { provider: DnsProvider | 'auto' } & Consent; result: OkMessage };
   'net.speedtest': { params: undefined; result: SpeedTestResult };
   'net.speedtest.history': { params: undefined; result: { results: SpeedTestResult[] } };
   'routes.servers': { params: { process?: string }; result: GameServers };
@@ -538,7 +549,7 @@ export interface Methods {
   'routes.trace': { params: { ip: string }; result: RouteTrace };
   'routes.forget': { params: { process: string; ip?: string }; result: { ok: boolean } };
   'actions.list': { params: undefined; result: ActionRecord[] | { actions: ActionRecord[] } };
-  'actions.undo': { params: { id: string }; result: OkMessage };
+  'actions.undo': { params: { id: string } & Consent; result: OkMessage };
 }
 export type Method = keyof Methods;
 

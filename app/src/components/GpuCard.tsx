@@ -56,7 +56,7 @@ function VersionsModal({ data, onClose: close }: { data: GpuVersions; onClose: (
     setResult(null);
     setRestoreFailed(false);
     try {
-      setResult(await client.request('gpu.installVersion', { id: chosen.id, createRestorePoint }));
+      setResult(await client.request('gpu.installVersion', { id: chosen.id, createRestorePoint, ...(createRestorePoint ? {} : { withoutRestorePoint: true }), confirmed: true }));
     } catch (e) {
       const rp = e instanceof ServiceError && e.code === 'restore_point_failed';
       setRestoreFailed(rp);
@@ -263,7 +263,9 @@ function DduWizard({ data, onClose }: { data: GpuVersions; onClose: () => void }
         afterwards,
         ...(afterwards === 'installVersion' ? { versionId } : {}),
         createRestorePoint,
-        restartNow: true
+        ...(createRestorePoint ? {} : { withoutRestorePoint: true }),
+        restartNow: true,
+        confirmed: true
       });
       if (!r.ok) throw new Error(r.message || 'Não foi possível preparar a limpeza.');
       setRestarting(r.message || 'Tudo pronto. O Windows vai reiniciar em Modo Seguro em instantes.');

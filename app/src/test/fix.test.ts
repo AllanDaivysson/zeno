@@ -43,3 +43,25 @@ describe('pendingSteps', () => {
     expect(pendingSteps(run).map((s) => s.actionId)).toEqual(['x']);
   });
 });
+
+describe('checkConsent (espelho do contrato do serviço)', () => {
+  it('bloqueia operações sensíveis sem confirmed: true', async () => {
+    const { checkConsent, CONSENT_METHODS } = await import('../lib/consent');
+    for (const m of CONSENT_METHODS) {
+      expect(() => checkConsent(m, {})).toThrow();
+      expect(() => checkConsent(m, { confirmed: 'true' })).toThrow();
+      expect(() => checkConsent(m, { confirmed: true })).not.toThrow();
+    }
+  });
+
+  it('sem ponto de restauração só com withoutRestorePoint: true', async () => {
+    const { checkConsent } = await import('../lib/consent');
+    expect(() => checkConsent('gpu.ddu.run', { confirmed: true, createRestorePoint: false })).toThrow(/ponto de restauração/);
+    expect(() => checkConsent('gpu.ddu.run', { confirmed: true, createRestorePoint: false, withoutRestorePoint: true })).not.toThrow();
+  });
+
+  it('leitura não exige consentimento', async () => {
+    const { checkConsent } = await import('../lib/consent');
+    expect(() => checkConsent('drivers.scan', undefined)).not.toThrow();
+  });
+});

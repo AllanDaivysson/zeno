@@ -81,7 +81,7 @@ function InstallModal({
     setResults(null);
     setProgress(null);
     try {
-      const r = await client.request('drivers.install', { updateIds: updates.map((u) => u.update.updateId), createRestorePoint });
+      const r = await client.request('drivers.install', { updateIds: updates.map((u) => u.update.updateId), createRestorePoint, ...(createRestorePoint ? {} : { withoutRestorePoint: true }), confirmed: true });
       setResults(r.results);
       onDone(r.results);
     } catch (e) {

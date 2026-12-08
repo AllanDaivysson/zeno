@@ -233,10 +233,11 @@ public sealed class Router
 
     public int InFlight => Volatile.Read(ref _inFlight);
 
-    public void Register(string method, Handler handler) => _handlers[method] = handler;
+    /// <summary>Registra o handler. Métodos de <see cref="Consent"/> passam SEMPRE pela checagem de consentimento.</summary>
+    public void Register(string method, Handler handler) => _handlers[method] = Consent.Guard(method, handler);
 
     public void Register(string method, Func<RequestContext, object?> handler) =>
-        _handlers[method] = ctx => Task.FromResult(handler(ctx));
+        Register(method, (Handler)(ctx => Task.FromResult(handler(ctx))));
 
     public IReadOnlyCollection<string> Methods => _handlers.Keys;
 

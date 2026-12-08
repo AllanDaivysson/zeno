@@ -115,7 +115,7 @@ function GameMode() {
         : undefined,
       footnote: 'Os valores anteriores ficam guardados: desligar o Modo Jogo restaura exatamente como estava.',
       onConfirm: async () => {
-        const r = await client.request('gamemode.apply', { items: toApply.map((i) => i.id), ...(closeList.length ? { closeApps: closeList.map((a) => a.process) } : {}) });
+        const r = await client.request('gamemode.apply', { confirmed: true, items: toApply.map((i) => i.id), ...(closeList.length ? { closeApps: closeList.map((a) => a.process) } : {}) });
         setResult(r);
         setApps(new Set());
         setChosen(null);
@@ -273,7 +273,7 @@ function Memtest() {
       ),
       footnote: null,
       onConfirm: async () => {
-        const r = await client.request('health.memtest.schedule', { restartNow });
+        const r = await client.request('health.memtest.schedule', { restartNow, confirmed: true });
         if (!r.ok) throw new Error(r.message || 'Não foi possível agendar o teste.');
         toast(r.message || (restartNow ? 'Teste agendado. Reiniciando…' : 'Teste agendado para o próximo reinício.'));
       }
@@ -570,7 +570,7 @@ function Dns() {
       ),
       footnote: 'A configuração anterior fica guardada: use “Voltar ao automático” ou o Histórico de ações para desfazer.',
       onConfirm: async () => {
-        const r = await client.request('net.dns.set', { provider });
+        const r = await client.request('net.dns.set', { provider, confirmed: true });
         if (!r.ok) throw new Error(r.message || 'Não foi possível trocar o DNS.');
         toast(r.message || 'DNS alterado.');
         await bench().catch(() => undefined);

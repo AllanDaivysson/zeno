@@ -236,7 +236,7 @@ function ActionsHistory() {
       ),
       footnote: null,
       onConfirm: async () => {
-        const r = await client.request('actions.undo', { id: a.id });
+        const r = await client.request('actions.undo', { id: a.id, confirmed: true });
         if (!r.ok) throw new Error(r.message || 'Não foi possível desfazer.');
         toast(r.message || 'Ação desfeita.');
         list.reload();
