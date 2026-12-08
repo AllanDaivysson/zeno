@@ -2,6 +2,7 @@
 
 mod autostart;
 mod overlay;
+mod privilege;
 mod sidecar;
 mod tray;
 
@@ -21,9 +22,14 @@ pub fn show_main(app: &AppHandle) {
     }
 }
 
-/// Escreve uma mensagem JSON (uma linha) no stdin do serviço.
+/// Envia uma mensagem JSON (uma linha) ao serviço. Sem a interface elevada, o que altera o
+/// Windows vai para um auxiliar aberto com UAC (o monitor recusaria).
 #[tauri::command]
-fn svc_send(sidecar: tauri::State<'_, Sidecar>, json: String) -> Result<(), String> {
+fn svc_send(app: AppHandle, sidecar: tauri::State<'_, Sidecar>, json: String) -> Result<(), String> {
+    if sidecar.mode() != "full" && privilege::method_of(&json).is_some_and(|m| privilege::is_privileged(&m)) {
+        privilege::run_operation(&app, json);
+        return Ok(());
+    }
     sidecar.send_line(&json)
 }
 

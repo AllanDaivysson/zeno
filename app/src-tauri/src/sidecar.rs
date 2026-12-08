@@ -11,6 +11,12 @@
 //! - Requisições internas (ids >= `INTERNAL_ID_BASE`, ex.: `rtss.setEnabled` do overlay) têm a
 //!   resposta tratada aqui e não são repassadas ao frontend.
 //!
+//! Transporte (ver `privilege.rs`):
+//! - interface elevada (legado): filho stdio com todos os métodos (`mode: "full"`);
+//! - interface comum com o monitor instalado: named pipe do monitor elevado (`mode: "monitor"`);
+//! - interface comum sem o monitor: filho stdio sem elevação em `--mode monitor` (`mode: "limited"`;
+//!   sensores que exigem administrador ficam indisponíveis até concluir a configuração).
+//!
 //! Contrato de inicialização do serviço:
 //!   `zeno-service.exe --presentmon "<caminho absoluto do PresentMon.exe>"`
 //!   e a variável de ambiente `ZENO_PRESENTMON=<mesmo caminho>`.
@@ -58,13 +64,21 @@ pub struct SvcStatus {
     /// Cresce a cada mudança: o frontend descarta estados mais antigos que o último visto
     /// (a resposta de `svc_status` pode chegar depois de um evento `svc://status` mais novo).
     pub seq: u64,
+    /// "full" | "monitor" | "limited" (ver o topo do arquivo).
+    pub mode: &'static str,
+}
+
+/// Canal com o serviço: processo filho (stdio) ou pipe do monitor (linhas para a tarefa de escrita).
+enum Transport {
+    Child(CommandChild),
+    Pipe(tokio::sync::mpsc::UnboundedSender<String>),
 }
 
 /// Requisição interna aguardando resposta: método e parâmetros enviados.
 type InternalRequest = (String, Value);
 
 pub struct Sidecar {
-    child: Mutex<Option<CommandChild>>,
+    transport: Mutex<Option<Transport>>,
     status: Mutex<SvcStatus>,
     shutting_down: AtomicBool,
     internal_id: AtomicU64,
@@ -76,12 +90,13 @@ pub struct Sidecar {
 impl Default for Sidecar {
     fn default() -> Self {
         Self {
-            child: Mutex::new(None),
+            transport: Mutex::new(None),
             status: Mutex::new(SvcStatus {
                 state: "restarting",
                 attempt: 0,
                 message: Some("Iniciando o serviço…".into()),
                 seq: 0,
+                mode: "full",
             }),
             shutting_down: AtomicBool::new(false),
             internal_id: AtomicU64::new(INTERNAL_ID_BASE),
@@ -97,17 +112,27 @@ impl Sidecar {
         lock(&self.status).clone()
     }
 
-    /// Escreve uma linha JSON no stdin do serviço.
+    /// Modo atual do transporte ("full" | "monitor" | "limited").
+    pub fn mode(&self) -> &'static str {
+        lock(&self.status).mode
+    }
+
+    /// Escreve uma linha JSON no serviço (stdin do filho ou pipe do monitor).
     pub fn send_line(&self, json: &str) -> Result<(), String> {
-        let mut guard = lock(&self.child);
-        let child = guard
+        let mut guard = lock(&self.transport);
+        let transport = guard
             .as_mut()
             .ok_or_else(|| "O serviço do Zeno não está em execução no momento.".to_string())?;
         let mut line = json.trim_end().replace(['\r', '\n'], " ");
         line.push('\n');
-        child
-            .write(line.as_bytes())
-            .map_err(|e| format!("Falha ao enviar comando ao serviço: {e}"))
+        match transport {
+            Transport::Child(child) => child
+                .write(line.as_bytes())
+                .map_err(|e| format!("Falha ao enviar comando ao serviço: {e}")),
+            Transport::Pipe(tx) => tx
+                .send(line)
+                .map_err(|_| "A conexão com o monitor do Zeno foi encerrada.".to_string()),
+        }
     }
 
     /// Envia uma requisição originada no Rust; a resposta é tratada em `handle_internal_response`.
@@ -206,11 +231,16 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
     }
 }
 
+/// Registra uma linha no log do serviço (usado pelo auxiliar de operações).
+pub fn log(app: &AppHandle, text: &str) {
+    app.state::<Sidecar>().write_log(text);
+}
+
 fn set_status(app: &AppHandle, state: &'static str, attempt: u32, message: Option<String>) {
     let sidecar = app.state::<Sidecar>();
     let status = {
         let mut guard = lock(&sidecar.status);
-        *guard = SvcStatus { state, attempt, message, seq: guard.seq + 1 };
+        *guard = SvcStatus { state, attempt, message, seq: guard.seq + 1, mode: guard.mode };
         guard.clone()
     };
     let _ = app.emit(EVENT_STATUS, status);
@@ -232,16 +262,19 @@ fn supervise(app: AppHandle) {
             return;
         }
         let started = Instant::now();
-        match spawn_child(&app) {
-            Ok(rx) => {
-                set_status(&app, "running", attempt, None);
+        match connect(&app) {
+            Ok(conn) => {
+                set_status(&app, "running", attempt, limited_message(lock(&sidecar.status).mode));
                 if attempt > 0 {
                     // Serviço novo não sabe do overlay ativo: reaplica (captura de FPS / RTSS).
                     crate::overlay::reapply(&app);
                 }
-                let reason = pump(&app, rx);
+                let reason = match conn {
+                    Connection::Child(rx) => pump(&app, rx),
+                    Connection::Pipe(client) => pump_pipe(&app, client),
+                };
                 // Soltar o filho fecha o Job Object e leva junto processos órfãos (PresentMon...).
-                lock(&sidecar.child).take();
+                lock(&sidecar.transport).take();
                 lock(&sidecar.internal_pending).clear();
                 if sidecar.shutting_down.load(Ordering::SeqCst) {
                     return;
@@ -279,7 +312,136 @@ fn supervise(app: AppHandle) {
     }
 }
 
-fn spawn_child(app: &AppHandle) -> Result<Receiver<CommandEvent>, String> {
+enum Connection {
+    Child(Receiver<CommandEvent>),
+    #[cfg(windows)]
+    Pipe(tokio::net::windows::named_pipe::NamedPipeClient),
+}
+
+fn limited_message(mode: &str) -> Option<String> {
+    (mode == "limited").then(|| {
+        "Configuração incompleta: sem o monitor do Zeno, temperaturas e alguns sensores ficam indisponíveis.".to_string()
+    })
+}
+
+fn set_mode(app: &AppHandle, mode: &'static str) {
+    lock(&app.state::<Sidecar>().status).mode = mode;
+}
+
+/// Escolhe o transporte: legado elevado, monitor pelo pipe, ou filho limitado sem elevação.
+fn connect(app: &AppHandle) -> Result<Connection, String> {
+    if crate::privilege::is_elevated() {
+        set_mode(app, "full");
+        return spawn_child(app, None).map(Connection::Child);
+    }
+    #[cfg(windows)]
+    if let Some(client) = connect_monitor(app) {
+        set_mode(app, "monitor");
+        return Ok(Connection::Pipe(client));
+    }
+    set_mode(app, "limited");
+    spawn_child(app, Some("monitor")).map(Connection::Child)
+}
+
+/// Conecta ao pipe do monitor; se ele não estiver rodando, pede ao Agendador para iniciá-lo.
+/// Só aceita um servidor que seja o `zeno-service.exe` da pasta do app.
+#[cfg(windows)]
+fn connect_monitor(app: &AppHandle) -> Option<tokio::net::windows::named_pipe::NamedPipeClient> {
+    use std::os::windows::io::AsRawHandle;
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    let sid = crate::privilege::user_sid()?;
+    let path = crate::privilege::monitor_pipe_path(&sid);
+    let expected = crate::privilege::service_exe()?;
+    let sidecar = app.state::<Sidecar>();
+    let open = || tauri::async_runtime::block_on(async { ClientOptions::new().open(&path) });
+    let mut client = open().ok();
+    if client.is_none() {
+        let task = crate::privilege::monitor_task_name(&sid);
+        let started = std::process::Command::new("schtasks.exe")
+            .args(["/Run", "/TN", &task])
+            .creation_flags_no_window()
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !started {
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while client.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(250));
+            client = open().ok();
+        }
+    }
+    let client = client?;
+    let server = crate::privilege::pipe_server_pid(client.as_raw_handle()).and_then(crate::privilege::image_path);
+    match server {
+        Some(image) if crate::privilege::same_path(&image, &expected) => Some(client),
+        _ => {
+            sidecar.write_log("pipe do monitor recusado: o servidor não é o zeno-service.exe do Zeno");
+            None
+        }
+    }
+}
+
+trait NoWindow {
+    fn creation_flags_no_window(&mut self) -> &mut Self;
+}
+
+impl NoWindow for std::process::Command {
+    fn creation_flags_no_window(&mut self) -> &mut Self {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            self.creation_flags(0x0800_0000);
+        }
+        self
+    }
+}
+
+/// Lê linhas do pipe do monitor até ele fechar; escreve as linhas enviadas por `send_line`.
+#[cfg(windows)]
+fn pump_pipe(app: &AppHandle, client: tokio::net::windows::named_pipe::NamedPipeClient) -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    *lock(&app.state::<Sidecar>().transport) = Some(Transport::Pipe(tx));
+    tauri::async_runtime::block_on(async move {
+        let (read, mut write) = tokio::io::split(client);
+        let writer = tauri::async_runtime::spawn(async move {
+            while let Some(line) = rx.recv().await {
+                if write.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut lines = BufReader::new(read).lines();
+        let reason = loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => {
+                    let line = line.trim();
+                    if !line.is_empty() {
+                        handle_line(app, line);
+                    }
+                }
+                Ok(None) => break "o monitor fechou a conexão".to_string(),
+                Err(e) => break format!("erro no pipe do monitor: {e}"),
+            }
+        };
+        writer.abort();
+        reason
+    })
+}
+
+/// Derruba a conexão atual para o supervisor reconectar (ex.: monitor recém-instalado).
+pub fn reconnect(app: &AppHandle) {
+    let transport = lock(&app.state::<Sidecar>().transport).take();
+    if let Some(Transport::Child(child)) = transport {
+        let _ = child.kill();
+    }
+}
+
+fn spawn_child(app: &AppHandle, mode: Option<&str>) -> Result<Receiver<CommandEvent>, String> {
     let mut cmd = app
         .shell()
         .sidecar(SIDECAR_NAME)
@@ -288,6 +450,9 @@ fn spawn_child(app: &AppHandle) -> Result<Receiver<CommandEvent>, String> {
         // Job Object: matar o serviço também mata os filhos dele (PresentMon, winget...).
         .set_process_group(true)
         .kill_on_drop(true);
+    if let Some(mode) = mode {
+        cmd = cmd.arg("--mode").arg(mode);
+    }
     if let Some(pm) = presentmon_path(app) {
         cmd = cmd
             .arg("--presentmon")
@@ -295,7 +460,7 @@ fn spawn_child(app: &AppHandle) -> Result<Receiver<CommandEvent>, String> {
             .env("ZENO_PRESENTMON", pm.as_os_str());
     }
     let (rx, child) = cmd.spawn().map_err(|e| e.to_string())?;
-    *lock(&app.state::<Sidecar>().child) = Some(child);
+    *lock(&app.state::<Sidecar>().transport) = Some(Transport::Child(child));
     Ok(rx)
 }
 
@@ -332,7 +497,7 @@ fn pump(app: &AppHandle, mut rx: Receiver<CommandEvent>) -> String {
     "canal de saída fechado".to_string()
 }
 
-fn handle_line(app: &AppHandle, line: &str) {
+pub(crate) fn handle_line(app: &AppHandle, line: &str) {
     match serde_json::from_str::<Value>(line) {
         Ok(msg) => {
             if let Some(id) = msg.get("id").and_then(Value::as_u64).filter(|id| *id >= INTERNAL_ID_BASE) {
@@ -486,8 +651,8 @@ pub fn shutdown(app: &AppHandle) {
     if crate::overlay::release_rtss(app) {
         std::thread::sleep(Duration::from_millis(400));
     }
-    let child = lock(&sidecar.child).take();
-    if let Some(child) = child {
+    let transport = lock(&sidecar.transport).take();
+    if let Some(Transport::Child(child)) = transport {
         let _ = child.kill();
     }
 }

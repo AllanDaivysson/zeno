@@ -30,4 +30,16 @@ panic = "abort"
 strip = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Shell",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
+  "Win32_System_Pipes",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+] }
+# Cliente do named pipe do monitor (leitura e escrita simultâneas). Já vem com o Tauri.
+tokio = { version = "1", features = ["net", "io-util", "sync", "time"] }
