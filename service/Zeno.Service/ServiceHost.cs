@@ -28,6 +28,7 @@ public sealed class ServiceHost : IDisposable
     private readonly AiExplainer _ai;
     private readonly DriverService _drivers;
     private readonly GameCaptureService _games;
+    private readonly GameArt _art;
     private readonly RtssOsd _rtss;
     private readonly ActionLog _actions;
     private readonly GpuDriverService _gpu;
@@ -35,6 +36,8 @@ public sealed class ServiceHost : IDisposable
     private readonly GameModeService _gameMode;
     private readonly StartupService _startup;
     private readonly NetService _net;
+    private readonly SpeedTest _speed;
+    private readonly Routes.RouteService _routes;
     private readonly FixService _fix;
 
     public Router Router { get; }
@@ -53,6 +56,8 @@ public sealed class ServiceHost : IDisposable
         _ai = new AiExplainer(_settings);
         _drivers = new DriverService(sink);
         _games = new GameCaptureService(sink, _sensors, _db, presentMonPath);
+        _art = new GameArt(_db);
+        _games.SessionStarted = (proc, pid) => _art.Remember(proc, pid);
         _rtss = new RtssOsd(_settings, _sensors, _games);
         var dbPath = Path.Combine(dataDir, "zeno.db");
         _actions = new ActionLog(dbPath, dataDir);
@@ -61,6 +66,8 @@ public sealed class ServiceHost : IDisposable
         _gameMode = new GameModeService(_db, _actions);
         _startup = new StartupService(_actions);
         _net = new NetService(sink, _db, _actions);
+        _speed = new SpeedTest(sink, _db);
+        _routes = new Routes.RouteService(sink, _db);
         var tools = new FixTools(_crashes, _sys, _db, _health, _gpu, _startup, _actions);
         _fix = new FixService(sink, _settings, _crashes, _sys, tools, _health, dbPath, _shutdown.Token);
         Router = new Router(sink, _shutdown.Token);
@@ -172,6 +179,11 @@ public sealed class ServiceHost : IDisposable
             return new { ok = true };
         });
         r.Register("games.sessions", _ => new { sessions = _games.Sessions() });
+        r.Register("games.art", async ctx =>
+        {
+            var procs = StringList(ctx, "processes") ?? throw new ServiceException("invalid_params", "Informe processes (lista).");
+            return new { items = await Task.Run(() => _art.Get(procs).Values.ToList(), ctx.Cancellation).ConfigureAwait(false) };
+        });
 
         r.Register("rtss.status", _ => RtssOsd.Status());
         r.Register("rtss.setEnabled", ctx =>
@@ -243,6 +255,22 @@ public sealed class ServiceHost : IDisposable
         r.Register("net.ping", async ctx => await _net.PingAsync(StringList(ctx, "targets"), ctx.Cancellation).ConfigureAwait(false));
         r.Register("net.dns.benchmark", async ctx => await _net.BenchmarkAsync(ctx.Cancellation).ConfigureAwait(false));
         r.Register("net.dns.set", async ctx => await _net.SetDnsAsync(Req(ctx, "provider"), "user", ctx.Cancellation).ConfigureAwait(false));
+        r.Register("net.speedtest", async ctx => await _speed.RunAsync(ctx.Cancellation).ConfigureAwait(false));
+        r.Register("net.speedtest.history", _ => new { results = _speed.History() });
+        r.Register("routes.servers", async ctx => await Task.Run(() => _routes.Servers(ctx.GetString("process")), ctx.Cancellation).ConfigureAwait(false));
+        r.Register("routes.ping", async ctx =>
+        {
+            var ip = Req(ctx, "ip");
+            var res = await _routes.PingAsync(ip, 20, ctx.Cancellation).ConfigureAwait(false);
+            if (ctx.GetString("process") is { } proc) _routes.RecordPing(proc, ip, res.AvgMs);
+            return res;
+        });
+        r.Register("routes.trace", async ctx => await _routes.TraceAsync(Req(ctx, "ip"), ctx.Cancellation).ConfigureAwait(false));
+        r.Register("routes.forget", ctx =>
+        {
+            _routes.Forget(Req(ctx, "process"), ctx.GetString("ip"));
+            return new { ok = true };
+        });
 
         r.Register("actions.list", _ => _actions.List());
         r.Register("actions.undo", async ctx => await _actions.UndoAsync(Req(ctx, "id"), "user", ctx.Cancellation).ConfigureAwait(false));
@@ -274,6 +302,7 @@ public sealed class ServiceHost : IDisposable
         }
         Safe("RTSS", _rtss.Dispose);
         Safe("captura de jogos", _games.Dispose);
+        Safe("rotas", _routes.Dispose);
         Safe("sensores", _sensors.Dispose);
         Safe("crashes", _crashes.Dispose);
         Safe("drivers", _drivers.Dispose);

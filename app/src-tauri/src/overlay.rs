@@ -32,6 +32,9 @@ pub struct OverlayConfig {
     pub items: Vec<String>,
     pub use_rtss: bool,
     pub rtss_running: bool,
+    /// Aparência (cores, fundo, tamanho); só repassada para a janela do overlay.
+    #[serde(default)]
+    pub style: serde_json::Value,
 }
 
 impl Default for OverlayConfig {
@@ -42,6 +45,7 @@ impl Default for OverlayConfig {
             items: vec!["fps".into(), "frametime".into(), "cpu".into(), "gpu".into(), "temps".into()],
             use_rtss: false,
             rtss_running: false,
+            style: serde_json::Value::Null,
         }
     }
 }
@@ -54,6 +58,8 @@ pub struct OverlayState {
     registered: Mutex<Option<Shortcut>>,
     active: AtomicBool,
     rtss_in_use: AtomicBool,
+    /// Incrementado a cada ativação; a thread que mantém o overlay no topo encerra quando muda.
+    generation: std::sync::atomic::AtomicU64,
     tray_item: Mutex<Option<MenuItem<Wry>>>,
 }
 
@@ -137,8 +143,10 @@ pub fn set_active(app: &AppHandle, active: bool) {
         } else if let Some(w) = &window {
             position_window(w, &cfg.position);
             show_without_focus(w);
+            keep_on_top(app);
         }
     } else {
+        state.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(w) = &window {
             hide_window(w);
         }
@@ -186,6 +194,57 @@ pub fn release_rtss(app: &AppHandle) -> bool {
             .state::<Sidecar>()
             .send_internal("rtss.setEnabled", json!({ "enabled": false }))
             .is_ok()
+}
+
+/// Enquanto o overlay próprio estiver ativo, reafirma o "sempre no topo" a cada segundo (jogos em
+/// janela sem bordas também se colocam no topo e cobrem o overlay) e avisa uma vez se o jogo
+/// em primeiro plano estiver em tela cheia exclusiva, onde nenhuma janela aparece por cima.
+fn keep_on_top(app: &AppHandle) {
+    let state = app.state::<OverlayState>();
+    let gen = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let mut warned = false;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            let state = app.state::<OverlayState>();
+            if state.generation.load(Ordering::SeqCst) != gen || !state.is_active() || state.rtss_in_use.load(Ordering::SeqCst) {
+                return;
+            }
+            let Some(w) = app.get_webview_window(LABEL) else { return };
+            reassert_topmost(&w);
+            if !warned && exclusive_fullscreen() {
+                warned = true;
+                let text = "O jogo está em tela cheia exclusiva, e nesse modo o Windows não mostra nenhuma janela por cima.                             Para ver o overlay, mude o jogo para \"Janela sem bordas\" (Borderless) nas opções de vídeo ou ligue o RTSS em Jogos.";
+                let _ = app.emit_to(crate::MAIN_LABEL, EVENT_NOTICE, json!({ "message": text }));
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
+fn reassert_topmost<R: Runtime>(win: &WebviewWindow<R>) {
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOOWNERZORDER};
+    if let Ok(hwnd) = win.hwnd() {
+        unsafe {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn reassert_topmost<R: Runtime>(_win: &WebviewWindow<R>) {}
+
+/// true quando um app Direct3D está em tela cheia exclusiva (QUNS_RUNNING_D3D_FULL_SCREEN).
+#[cfg(windows)]
+fn exclusive_fullscreen() -> bool {
+    use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
+    unsafe { SHQueryUserNotificationState().map(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN).unwrap_or(false) }
+}
+
+#[cfg(not(windows))]
+fn exclusive_fullscreen() -> bool {
+    false
 }
 
 /// Posiciona a janela no canto configurado da área de trabalho do monitor principal.

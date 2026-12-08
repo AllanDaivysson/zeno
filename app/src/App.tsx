@@ -8,11 +8,13 @@ import { Dashboard } from './views/Dashboard';
 import { Drivers } from './views/Drivers';
 import { Games } from './views/Games';
 import { Optimize } from './views/Optimize';
+import { RoutesView } from './views/Routes';
 import { SettingsView } from './views/Settings';
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'painel', label: 'Painel' },
   { id: 'jogos', label: 'Jogos' },
+  { id: 'rotas', label: 'Rotas' },
   { id: 'otimizar', label: 'Otimizar' },
   { id: 'crashes', label: 'Crashes' },
   { id: 'drivers', label: 'Drivers' },
@@ -116,6 +118,7 @@ export function App() {
       <main ref={mainRef}>
         {tab === 'painel' && <Dashboard />}
         {tab === 'jogos' && <Games />}
+        {tab === 'rotas' && <RoutesView />}
         {tab === 'otimizar' && <Optimize />}
         {tab === 'crashes' && <Crashes />}
         {tab === 'drivers' && <Drivers />}

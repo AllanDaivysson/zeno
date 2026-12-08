@@ -2,11 +2,12 @@ import { Gamepad2, History, Play, RotateCw, Square, Timer } from 'lucide-react';
 import { memo, useEffect, useState } from 'react';
 import { Legend, LineChart } from '../components/charts';
 import { OverlaySettings } from '../components/OverlaySettings';
+import { AppIcon, gameName, useGameArt } from '../components/AppIcon';
 import { AsyncView, Badge, Btn, Card, Empty, LOOKS, PIcon, Pill, ULine, UHead } from '../components/ui';
 import { errorMessage } from '../lib/client';
 import * as f from '../lib/format';
 import { useApp, useLive, useServiceData } from '../state';
-import type { GameFrame, GameSession } from '../types';
+import type { GameArtInfo, GameFrame, GameSession } from '../types';
 
 /** Sem eventos `game` há mais que isso = nenhum jogo apresentando frames. */
 const STALE_MS = 3500;
@@ -22,16 +23,24 @@ function Tile({ label, value, alt }: { label: string; value: string; alt?: strin
 }
 
 function LivePanel({ frames, latest }: { frames: GameFrame[]; latest: GameFrame }) {
+  const art = useGameArt([latest.process]).get(latest.process);
   const x = frames.map((_, i) => i - frames.length + 1);
   const xFormat = (v: number): string => (v === 0 ? 'agora' : `${v} s`);
   return (
     <>
       <div className="grid" style={{ gridTemplateColumns: 'minmax(0, 1.1fr) minmax(0, 1fr)' }}>
         <Card className="ov">
+          {art?.banner ? <img className="game-banner" src={art.banner} alt="" /> : null}
           <div className="card-head">
-            <span className="proc">
-              <span className="live-dot" aria-hidden="true" />
-              {latest.process}
+            <span className="game-title">
+              <AppIcon src={art?.icon} name={gameName(latest.process, art)} size={40} />
+              <span>
+                <span className="game-name">
+                  <span className="live-dot" aria-hidden="true" />
+                  {gameName(latest.process, art)}
+                </span>
+                <span className="game-proc">{latest.process}{art?.store ? ` · ${art.store}` : ''}</span>
+              </span>
             </span>
             <span className="sub" title="Aplicativo em primeiro plano que está desenhando frames (pode não ser um jogo)">
               PID {latest.pid}
@@ -159,9 +168,7 @@ const Sessions = memo(function Sessions() {
                 </tr>
               </thead>
               <tbody>
-                {list.map((s) => (
-                  <SessionRow key={s.id} s={s} open={open === s.id} onToggle={() => setOpen(open === s.id ? null : s.id)} />
-                ))}
+                <SessionRows list={list} open={open} setOpen={setOpen} />
               </tbody>
             </table>
           )
@@ -171,12 +178,26 @@ const Sessions = memo(function Sessions() {
   );
 });
 
-function SessionRow({ s, open, onToggle }: { s: GameSession; open: boolean; onToggle: () => void }) {
+function SessionRows({ list, open, setOpen }: { list: GameSession[]; open: string | null; setOpen: (id: string | null) => void }) {
+  const arts = useGameArt(list.map((s) => s.process));
+  return (
+    <>
+      {list.map((s) => (
+        <SessionRow key={s.id} s={s} art={arts.get(s.process)} open={open === s.id} onToggle={() => setOpen(open === s.id ? null : s.id)} />
+      ))}
+    </>
+  );
+}
+
+function SessionRow({ s, art, open, onToggle }: { s: GameSession; art: GameArtInfo | null | undefined; open: boolean; onToggle: () => void }) {
   return (
     <>
       <tr className={`clickable${open ? ' selected' : ''}`} onClick={onToggle} aria-expanded={open} tabIndex={0} onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && onToggle()}>
         <td>
-          <b>{s.process}</b>
+          <span className="game-cell" title={s.process}>
+            <AppIcon src={art?.icon} name={gameName(s.process, art)} size={26} />
+            <b>{gameName(s.process, art)}</b>
+          </span>
         </td>
         <td>{f.dateTime(s.startedAt)}</td>
         <td>{f.duration(s.durationSec)}</td>

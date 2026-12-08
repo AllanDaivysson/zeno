@@ -588,7 +588,6 @@ public sealed class FixService
         Name = t.Name,
         Description = t.Description,
         InputSchema = InputSchema.FromRawUnchecked(FixTools.Schema(t)),
-        Strict = true,
     }).ToList();
 
     private static readonly Lazy<List<ToolUnion>> Tools = new(BuildTools);

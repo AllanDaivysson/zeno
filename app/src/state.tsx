@@ -5,7 +5,7 @@ import { fixRunsReducer, needsUser, type FixRunsState } from './lib/fix';
 import type { Host } from './lib/host';
 import type { CrashEvent, DriverDevice, DriversProgress, DriverInstallResult, FixRun, GameFrame, RtssStatus, SensorFrame, Settings, SvcStatus } from './types';
 
-export type Tab = 'painel' | 'jogos' | 'otimizar' | 'crashes' | 'drivers' | 'ajustes';
+export type Tab = 'painel' | 'jogos' | 'rotas' | 'otimizar' | 'crashes' | 'drivers' | 'ajustes';
 export const LIVE_WINDOW = 60;
 
 export interface Toast {

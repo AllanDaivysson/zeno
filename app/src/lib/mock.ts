@@ -219,7 +219,7 @@ export function createMockHost(): Host {
   let settings: Settings = {
     alerts: { enabled: true, cpuTempLimit: 90, gpuTempLimit: 85 },
     historyEnabled: true,
-    overlay: { hotkey: 'Shift+F10', position: 'top-left', useRtss: false, items: ['fps', 'frametime', 'cpu', 'gpu', 'temps'] },
+    overlay: { hotkey: 'Shift+F10', position: 'top-left', useRtss: false, items: ['fps', 'frametime', 'cpu', 'gpu', 'temps'], style: { textColor: '#F2F2F2', labelColor: 'auto', bgColor: '#0A0A10', bgOpacity: 62, scale: 100, shadow: true } },
     autostart: false,
     theme: 'light',
     aiKeySet: false,
@@ -464,6 +464,9 @@ export function createMockHost(): Host {
       return { ok: true };
     },
     'games.sessions': () => ({ sessions: sessions() }),
+    'games.art': (p: Methods['games.art']['params']) => ({
+      items: p.processes.map((process) => ({ process, name: { 'cs2.exe': 'Counter-Strike 2', 'eldenring.exe': 'ELDEN RING', 'RocketLeague.exe': 'Rocket League' }[process] ?? null, exePath: null, icon: null, banner: null, store: null }))
+    }),
     'rtss.status': () => ({ installed: true, running: false, path: 'C:\Program Files (x86)\RivaTuner Statistics Server' }),
     'rtss.setEnabled': (p: Methods['rtss.setEnabled']['params']) => {
       if (p.enabled) throw { code: 'rtss_not_running', message: 'O RivaTuner Statistics Server está instalado, mas não está em execução. Abra o RTSS e tente novamente.' };
@@ -625,6 +628,49 @@ export function createMockHost(): Host {
       logAction('user', 'net.dns.set', p.provider === 'auto' ? 'Voltou o DNS para automático' : `Trocou o DNS para ${p.provider}`);
       return { ok: true, message: 'DNS alterado.' };
     },
+    'net.speedtest': async () => {
+      for (let i = 0; i <= 20; i++) {
+        const phase = i < 2 ? 'latency' : i < 11 ? 'download' : 'upload';
+        event('net.speed', { phase, percent: i * 5, mbps: phase === 'latency' ? null : phase === 'download' ? rand(680, 730) : rand(380, 420), message: phase === 'download' ? 'Medindo o download…' : 'Medindo o upload…' });
+        await sleep(300);
+      }
+      return { time: nowIso(), downloadMbps: 721.8, uploadMbps: 402, latencyMs: 18, jitterMs: 2.1, server: 'Cloudflare GRU (São Paulo)', downloadedMb: 887, uploadedMb: 489, error: null };
+    },
+    'net.speedtest.history': () => ({ results: [] }),
+    'routes.servers': (p: Methods['routes.servers']['params']) => ({
+      process: p.process ?? null,
+      pid: capturing ? 12844 : null,
+      watching: true,
+      watchError: null,
+      live: capturing ? [{ ip: '177.54.144.21', port: 7797, packets: 18342, bytes: 2_400_000, lastSeen: nowIso(), active: true }] : [],
+      learned: [{ ip: '18.231.20.14', port: 7777, lastSeen: new Date(Date.now() - 86_400_000).toISOString(), lastPingMs: 31 }]
+    }),
+    'routes.ping': async (p: Methods['routes.ping']['params']) => {
+      await sleep(1500);
+      return { ip: p.ip, avgMs: 28.4, minMs: 26, maxMs: 35, jitterMs: 1.9, lossPct: 0, samples: 20 };
+    },
+    'routes.trace': async (p: Methods['routes.trace']['params']) => {
+      for (let i = 1; i <= 8; i++) {
+        event('routes.progress', { percent: i * 12, message: `Salto ${i}…` });
+        await sleep(250);
+      }
+      return {
+        target: p.ip,
+        reached: true,
+        hops: [
+          { ttl: 1, ip: '192.168.100.1', rttMs: 0.6, lossPct: 0, host: null, zone: 'casa' },
+          { ttl: 2, ip: null, rttMs: null, lossPct: null, host: null, zone: null },
+          { ttl: 3, ip: '100.122.82.141', rttMs: 2.3, lossPct: 0, host: null, zone: 'provedor' },
+          { ttl: 4, ip: '100.122.18.37', rttMs: 6.7, lossPct: 0, host: null, zone: 'provedor' },
+          { ttl: 5, ip: '187.16.216.9', rttMs: 9.1, lossPct: 0, host: 'ix-sp.example.net', zone: 'internet' },
+          { ttl: 6, ip: '52.93.62.10', rttMs: 27.5, lossPct: 0, host: null, zone: 'internet' },
+          { ttl: 7, ip: p.ip, rttMs: 28.4, lossPct: 0, host: null, zone: 'internet' }
+        ],
+        analysis: 'O maior aumento é no salto 6 (52.93.62.10): +18 ms, no meio do caminho, entre redes. Esse é o tipo de trecho que uma rota alternativa pode evitar.',
+        worstHop: 6
+      };
+    },
+    'routes.forget': () => ({ ok: true }),
     'actions.list': () => ({ actions: structuredClone(actions) }),
     'actions.undo': (p: Methods['actions.undo']['params']) => {
       const a = actions.find((x) => x.id === p.id);

@@ -3,6 +3,7 @@ import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { getHost } from '../lib/host';
 import * as f from '../lib/format';
+import { normalizeStyle, styleVars } from '../lib/overlayStyle';
 import type { GameFrame, OverlayConfig, SensorFrame } from '../types';
 import './overlay.css';
 
@@ -50,7 +51,7 @@ function Overlay({ config, frames, now }: { config: OverlayConfig; frames: Frame
   const [v, h] = config.position.split('-');
 
   return (
-    <div className="ov-root" data-v={v} data-h={h}>
+    <div className="ov-root" data-v={v} data-h={h} data-label={normalizeStyle(config.style).labelColor === 'auto' ? 'auto' : 'fixed'} style={styleVars(normalizeStyle(config.style))}>
       <div className="ov-panel">
         {items.has('fps') ? (
           <Row k="FPS" cls="k-fps">

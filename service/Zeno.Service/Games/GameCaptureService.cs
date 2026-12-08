@@ -46,6 +46,8 @@ public sealed class GameCaptureService : IDisposable
     private readonly IMessageSink _sink;
     private readonly SensorService _sensors;
     private readonly Database _db;
+    /// <summary>Chamado (fora do lock) quando uma sessão de jogo é confirmada: nome do processo e pid.</summary>
+    public Action<string, int>? SessionStarted { get; set; }
     private readonly string? _presentMonPath;
     private readonly object _lock = new();
 
@@ -446,6 +448,11 @@ public sealed class GameCaptureService : IDisposable
                 }
                 s.Confirmed = true;
                 Log.Info($"Sessão de jogo iniciada: {s.Process} (pid {s.Pid})");
+                if (SessionStarted is { } cb)
+                {
+                    var (proc, pid) = (s.Process, s.Pid);
+                    ThreadPool.QueueUserWorkItem(_ => { try { cb(proc, pid); } catch (Exception ex) { Log.Warn("SessionStarted: " + ex.Message); } });
+                }
             }
         }
         else if (!s.Confirmed)

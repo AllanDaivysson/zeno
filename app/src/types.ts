@@ -75,6 +75,18 @@ export interface GameSessionPoint {
   gpuLoad: number | null;
 }
 
+/** Nome, ícone e arte de um jogo, achados pelo nome do processo. */
+export interface GameArtInfo {
+  process: string;
+  name: string | null;
+  exePath: string | null;
+  /** ícone do executável (data URL PNG) */
+  icon: string | null;
+  /** banner horizontal da Steam (data URL JPEG) */
+  banner: string | null;
+  store: string | null;
+}
+
 export interface GameSession {
   id: string;
   process: string;
@@ -144,7 +156,7 @@ export type Theme = 'light' | 'dark' | 'system';
 export interface Settings {
   alerts: { enabled: boolean; cpuTempLimit: number; gpuTempLimit: number };
   historyEnabled: boolean;
-  overlay: { hotkey: string; position: OverlayPosition; useRtss: boolean; items: OverlayItem[] };
+  overlay: { hotkey: string; position: OverlayPosition; useRtss: boolean; items: OverlayItem[]; style: OverlayStyle };
   autostart: boolean;
   theme: Theme;
   aiKeySet: boolean;
@@ -325,6 +337,8 @@ export interface StartupItem {
   impact: 'alto' | 'médio' | 'baixo' | null;
   impactSource: string | null;
   signed: boolean | null;
+  /** ícone do programa (data URL PNG) */
+  icon?: string | null;
 }
 
 export interface PingResult {
@@ -360,6 +374,81 @@ export interface DnsCurrent {
 export interface DnsBenchmark {
   current: DnsCurrent | null;
   results: DnsBenchmarkEntry[];
+}
+
+export interface GameServer {
+  ip: string;
+  port: number;
+  packets: number;
+  bytes: number;
+  lastSeen: ISO;
+  /** trocou pacotes nos últimos 5 s */
+  active: boolean;
+}
+
+export interface LearnedServer {
+  ip: string;
+  port: number;
+  lastSeen: ISO;
+  lastPingMs: number | null;
+}
+
+export interface GameServers {
+  process: string | null;
+  pid: number | null;
+  watching: boolean;
+  watchError: string | null;
+  live: GameServer[];
+  learned: LearnedServer[];
+}
+
+export type RouteZone = 'casa' | 'provedor' | 'internet';
+
+export interface RouteHop {
+  ttl: number;
+  ip: string | null;
+  rttMs: number | null;
+  lossPct: number | null;
+  host: string | null;
+  zone: RouteZone | null;
+}
+
+export interface RouteTrace {
+  target: string;
+  reached: boolean;
+  hops: RouteHop[];
+  analysis: string;
+  worstHop: number | null;
+}
+
+export interface RoutePing {
+  ip: string;
+  avgMs: number | null;
+  minMs: number | null;
+  maxMs: number | null;
+  jitterMs: number | null;
+  lossPct: number | null;
+  samples: number;
+}
+
+export interface SpeedTestResult {
+  time: ISO;
+  downloadMbps: number | null;
+  uploadMbps: number | null;
+  latencyMs: number | null;
+  jitterMs: number | null;
+  server: string;
+  downloadedMb: number;
+  uploadedMb: number;
+  error: string | null;
+}
+
+export interface SpeedProgress {
+  phase: 'latency' | 'download' | 'upload' | 'done';
+  percent: number;
+  /** velocidade no último quarto de segundo */
+  mbps: number | null;
+  message: string;
 }
 
 export interface NetProgress {
@@ -400,6 +489,7 @@ export interface Methods {
   'games.start': { params: undefined; result: { ok: boolean } };
   'games.stop': { params: undefined; result: { ok: boolean } };
   'games.sessions': { params: undefined; result: { sessions: GameSession[] } };
+  'games.art': { params: { processes: string[] }; result: { items: GameArtInfo[] } };
   'rtss.status': { params: undefined; result: RtssStatus };
   'rtss.setEnabled': { params: { enabled: boolean }; result: { ok: boolean } };
   'settings.get': { params: undefined; result: Settings };
@@ -430,6 +520,12 @@ export interface Methods {
   'net.ping': { params: { targets?: string[] }; result: PingResult[] | { results: PingResult[] } };
   'net.dns.benchmark': { params: undefined; result: DnsBenchmark };
   'net.dns.set': { params: { provider: DnsProvider | 'auto' }; result: OkMessage };
+  'net.speedtest': { params: undefined; result: SpeedTestResult };
+  'net.speedtest.history': { params: undefined; result: { results: SpeedTestResult[] } };
+  'routes.servers': { params: { process?: string }; result: GameServers };
+  'routes.ping': { params: { ip: string; process?: string }; result: RoutePing };
+  'routes.trace': { params: { ip: string }; result: RouteTrace };
+  'routes.forget': { params: { process: string; ip?: string }; result: { ok: boolean } };
   'actions.list': { params: undefined; result: ActionRecord[] | { actions: ActionRecord[] } };
   'actions.undo': { params: { id: string }; result: OkMessage };
 }
@@ -447,6 +543,8 @@ export interface Events {
   'fix.update': FixRun;
   'gpu.ddu.done': { ok: boolean; message: string };
   'net.progress': NetProgress;
+  'net.speed': SpeedProgress;
+  'routes.progress': NetProgress;
 }
 export type EventName = keyof Events;
 
@@ -471,7 +569,21 @@ export interface SvcStatus {
 }
 
 /** Configuração do overlay mantida pelo shell Rust. */
+/** Aparência do overlay. Cores em #RRGGBB; labelColor 'auto' = uma cor por métrica. */
+export interface OverlayStyle {
+  textColor: string;
+  labelColor: string;
+  bgColor: string;
+  /** 0 = sem fundo; 100 = opaco */
+  bgOpacity: number;
+  /** tamanho do texto em % (80–160) */
+  scale: number;
+  /** contorno escuro no texto */
+  shadow: boolean;
+}
+
 export interface OverlayConfig {
+  style?: OverlayStyle | null;
   hotkey: string;
   position: OverlayPosition;
   items: OverlayItem[];

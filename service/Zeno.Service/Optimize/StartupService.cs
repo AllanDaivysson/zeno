@@ -11,7 +11,7 @@ using Zeno.Service.Util;
 namespace Zeno.Service.Optimize;
 
 public sealed record StartupItem(string Id, string Name, string? Publisher, string Command, string Location, bool Enabled,
-    string? Impact, string? ImpactSource, bool? Signed);
+    string? Impact, string? ImpactSource, bool? Signed, string? Icon = null);
 
 /// <summary>
 /// Programas na inicialização. Ativar/desativar usa as chaves StartupApproved (mesmo mecanismo do Gerenciador de Tarefas):
@@ -135,7 +135,8 @@ public sealed partial class StartupService
             impact = ms >= 3000 ? "alto" : ms >= 1000 ? "médio" : "baixo";
             source = $"Atraso de {ms / 1000.0:0.0} s no boot medido pelo Windows (Diagnostics-Performance)";
         }
-        return new StartupItem(MakeId(location, key), display, publisher, command, location, enabled, impact, source, signed);
+        var iconFile = exe != null && File.Exists(exe) ? exe : (File.Exists(command) ? command : null);
+        return new StartupItem(MakeId(location, key), display, publisher, command, location, enabled, impact, source, signed, IconExtractor.DataUrl(iconFile, 48));
     }
 
     /// <summary>Executável de uma linha de comando do Run: "C:\x y\a.exe" -arg ou C:\a.exe -arg.</summary>

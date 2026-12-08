@@ -18,6 +18,21 @@ public sealed class OverlaySettings
     public string Position { get; set; } = "top-left";
     public bool UseRtss { get; set; }
     public List<string> Items { get; set; } = new() { "fps", "frametime", "cpu", "gpu", "temps" };
+    public OverlayStyle Style { get; set; } = new();
+}
+
+/// <summary>Aparência do overlay. Cores em #RRGGBB; LabelColor "auto" = uma cor por métrica.</summary>
+public sealed class OverlayStyle
+{
+    public string TextColor { get; set; } = "#F2F2F2";
+    public string LabelColor { get; set; } = "auto";
+    public string BgColor { get; set; } = "#0A0A10";
+    /// <summary>0 = sem fundo; 100 = fundo opaco.</summary>
+    public int BgOpacity { get; set; } = 62;
+    /// <summary>Tamanho do texto em % (80–160).</summary>
+    public int Scale { get; set; } = 100;
+    /// <summary>Contorno escuro no texto (deixa legível sem fundo).</summary>
+    public bool Shadow { get; set; } = true;
 }
 
 public sealed class Settings
@@ -94,6 +109,9 @@ public sealed class SettingsStore
         return new Settings();
     }
 
+    private static bool IsHexColor(string? c) =>
+        c is { Length: 7 } && c[0] == '#' && c.Skip(1).All(Uri.IsHexDigit);
+
     private static void Sanitize(Settings s)
     {
         s.Alerts ??= new AlertSettings();
@@ -102,6 +120,12 @@ public sealed class SettingsStore
         s.Overlay.Items = s.Overlay.Items.Where(i => OverlayItems.Contains(i)).Distinct().ToList();
         if (!Positions.Contains(s.Overlay.Position)) s.Overlay.Position = "top-left";
         if (!IsValidHotkey(s.Overlay.Hotkey)) s.Overlay.Hotkey = "Shift+F10";
+        var st = s.Overlay.Style ??= new OverlayStyle();
+        if (!IsHexColor(st.TextColor)) st.TextColor = "#F2F2F2";
+        if (st.LabelColor != "auto" && !IsHexColor(st.LabelColor)) st.LabelColor = "auto";
+        if (!IsHexColor(st.BgColor)) st.BgColor = "#0A0A10";
+        st.BgOpacity = Math.Clamp(st.BgOpacity, 0, 100);
+        st.Scale = Math.Clamp(st.Scale, 80, 160);
         if (!Themes.Contains(s.Theme)) s.Theme = "system";
         s.Alerts.CpuTempLimit = Math.Clamp(s.Alerts.CpuTempLimit, 40, 115);
         s.Alerts.GpuTempLimit = Math.Clamp(s.Alerts.GpuTempLimit, 40, 115);
@@ -160,6 +184,23 @@ public sealed class SettingsStore
                         if (!list.Contains(v)) list.Add(v);
                     }
                     s.Overlay.Items = list;
+                }
+                if (o.TryGetProperty("style", out var sty) && sty.ValueKind == JsonValueKind.Object)
+                {
+                    var st = s.Overlay.Style;
+                    string Color(string name, bool allowAuto)
+                    {
+                        var v = sty.GetProperty(name);
+                        var c = v.ValueKind == JsonValueKind.String ? v.GetString()!.Trim() : null;
+                        if (c != null && ((allowAuto && c == "auto") || IsHexColor(c))) return c.ToUpperInvariant() == "AUTO" ? "auto" : c.ToUpperInvariant();
+                        throw new ServiceException("invalid_params", "Cor do overlay inválida (use #RRGGBB).");
+                    }
+                    if (sty.TryGetProperty("textColor", out _)) st.TextColor = Color("textColor", false);
+                    if (sty.TryGetProperty("labelColor", out _)) st.LabelColor = Color("labelColor", true);
+                    if (sty.TryGetProperty("bgColor", out _)) st.BgColor = Color("bgColor", false);
+                    if (TryNum(sty, "bgOpacity", out var bo)) st.BgOpacity = (int)RequireRange(bo, 0, 100, "Opacidade do fundo");
+                    if (TryNum(sty, "scale", out var sc)) st.Scale = (int)RequireRange(sc, 80, 160, "Tamanho do texto");
+                    if (TryBool(sty, "shadow", out var sh)) st.Shadow = sh;
                 }
             }
 

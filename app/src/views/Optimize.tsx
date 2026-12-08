@@ -7,6 +7,8 @@ import { errorMessage } from '../lib/client';
 import * as f from '../lib/format';
 import { HEALTH_LABEL, diskLevel, errors, listOf, pingLevel, pingMethod, powerOn, sortPing, sortStartup, wear, wearLevel } from '../lib/v2';
 import { useApp, useServiceData } from '../state';
+import { AppIcon } from '../components/AppIcon';
+import { SpeedTestCard } from '../components/SpeedTestCard';
 import type { DiskHealth, DnsBenchmark, DnsProvider, GameModeItem, GameModeResult, NetProgress, PingResult, StartupItem } from '../types';
 
 type Section = 'jogo' | 'saude' | 'inicio' | 'rede';
@@ -402,11 +404,16 @@ function Startup() {
                   {rows.map((it) => (
                     <tr key={it.id} className={it.enabled ? undefined : 'muted-row'}>
                       <td>
-                        <div className="cell-title" title={it.command}>
-                          {it.name}
-                        </div>
-                        <div className="cell-sub" title={it.command}>
-                          {it.command}
+                        <div className="app-cell">
+                          <AppIcon src={it.icon} name={it.name} size={28} />
+                          <div style={{ minWidth: 0 }}>
+                            <div className="cell-title" title={it.command}>
+                              {it.name}
+                            </div>
+                            <div className="cell-sub" title={it.command}>
+                              {it.command}
+                            </div>
+                          </div>
                         </div>
                       </td>
                       <td>
@@ -654,6 +661,7 @@ function Dns() {
 function Network() {
   return (
     <div className="stack">
+      <SpeedTestCard />
       <Ping />
       <Dns />
     </div>
@@ -666,7 +674,7 @@ const SUB: Record<Section, string> = {
   jogo: 'Otimizações reversíveis com um clique para jogar.',
   saude: 'Desgaste e erros dos discos e teste da memória RAM.',
   inicio: 'Programas que abrem sozinhos ao entrar no Windows.',
-  rede: 'Latência para servidores de jogos e velocidade do DNS.'
+  rede: 'Velocidade da internet, latência para servidores de jogos e DNS.'
 };
 
 export function Optimize() {

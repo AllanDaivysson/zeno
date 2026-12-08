@@ -1,16 +1,16 @@
 /* Overlay in-game: texto compacto estilo Afterburner sobre fundo escuro semitransparente. */
 html, body, #overlay-root { margin: 0; height: 100%; background: transparent; overflow: hidden; }
-body { font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace; font-size: 13px; color: #f2f2f2; user-select: none; cursor: default; }
-.ov-root { height: 100%; display: flex; padding: 2px; }
+body { font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace; user-select: none; cursor: default; }
+.ov-root { height: 100%; display: flex; padding: 2px; font-size: var(--ov-font, 13px); color: var(--ov-text, #f2f2f2); }
 .ov-root[data-v='bottom'] { align-items: flex-end; }
 .ov-root[data-h='right'] { justify-content: flex-end; }
-.ov-panel { background: rgba(10, 10, 16, 0.62); border-radius: 8px; padding: 6px 10px; line-height: 1.45; text-shadow: 0 1px 1px rgba(0, 0, 0, 0.85); font-variant-numeric: tabular-nums; min-width: 150px; height: max-content; }
+.ov-panel { background: var(--ov-bg, rgba(10, 10, 16, 0.62)); border-radius: 8px; padding: 6px 10px; line-height: 1.45; text-shadow: var(--ov-shadow, 0 1px 1px rgba(0, 0, 0, 0.85)); font-variant-numeric: tabular-nums; min-width: 150px; height: max-content; }
 .ov-row { display: flex; gap: 8px; white-space: nowrap; align-items: baseline; }
-.ov-k { width: 38px; font-weight: 700; flex: none; }
+.ov-k { width: 3em; font-weight: 700; flex: none; }
 .ov-v { font-weight: 600; }
-.ov-u { opacity: 0.7; font-size: 11px; margin-left: 1px; }
-.ov-fps .ov-v { font-size: 20px; }
-.ov-dim { opacity: 0.6; font-size: 11px; }
+.ov-u { opacity: 0.7; font-size: 0.85em; margin-left: 1px; }
+.ov-fps .ov-v { font-size: 1.55em; }
+.ov-dim { opacity: 0.6; font-size: 0.85em; }
 .k-fps { color: #7dff8a; }
 .k-ft { color: #7ce3ff; }
 .k-cpu { color: #b3a8ff; }
@@ -18,3 +18,5 @@ body { font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace; font-siz
 .k-ram { color: #6fe3b5; }
 .k-vram { color: #ffd36e; }
 .hot { color: #ff6b6b; }
+/* Cor única para os rótulos quando o usuário escolheu uma (data-label=fixed). */
+.ov-root[data-label='fixed'] .ov-k { color: var(--ov-label); }
