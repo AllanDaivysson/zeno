@@ -154,10 +154,11 @@ public sealed class HardeningTests : IDisposable
     public async Task Processo_real_que_falha_ou_estoura_o_tempo_nao_vira_sucesso()
     {
         var cmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        var powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
         var fail = await Proc.RunAsync(cmd, ["/c", "exit 5"], TimeSpan.FromSeconds(30), CancellationToken.None);
         Assert.Equal("command_failed", Assert.Throws<ServiceException>(() => FixTools.RepairResult("DISM", fail)).Code);
 
-        var slow = await Proc.RunAsync(Path.Combine(Environment.SystemDirectory, "ping.exe"), ["-n", "30", "127.0.0.1"], TimeSpan.FromSeconds(1), CancellationToken.None);
+        var slow = await Proc.RunAsync(powershell, ["-NoProfile", "-Command", "Start-Sleep -Seconds 30"], TimeSpan.FromSeconds(1), CancellationToken.None);
         Assert.True(slow.TimedOut);
         Assert.True(slow.ProcessStopped);
         Assert.Equal("timeout", Assert.Throws<ServiceException>(() => FixTools.RepairResult("SFC", slow)).Code);
@@ -170,9 +171,10 @@ public sealed class HardeningTests : IDisposable
     [Trait("Category", "Integration")]
     public async Task Cancelamento_real_encerra_o_processo_e_informa_saida_parcial()
     {
+        var powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
         var ex = await Assert.ThrowsAsync<Proc.ProcessCancelledException>(() =>
-            Proc.RunAsync(Path.Combine(Environment.SystemDirectory, "ping.exe"), ["-n", "30", "127.0.0.1"], TimeSpan.FromMinutes(1), cts.Token));
+            Proc.RunAsync(powershell, ["-NoProfile", "-Command", "Write-Output partial; Start-Sleep -Seconds 30"], TimeSpan.FromMinutes(1), cts.Token));
         Assert.True(ex.ProcessStopped);
     }
 
