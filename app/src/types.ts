@@ -160,8 +160,10 @@ export interface Settings {
   autostart: boolean;
   theme: Theme;
   aiKeySet: boolean;
-  /** v2: a IA pode executar ações seguras sem pedir aprovação (padrão true). */
+  /** a IA pode executar ações "seguras" sem pedir aprovação (padrão false). */
   aiAutoSafeActions: boolean;
+  /** a atualização desligou uma permissão concedida por versão anterior: mostrar aviso até a pessoa decidir */
+  aiAutoSafeActionsRevokedNotice?: boolean;
 }
 
 export type HistoryMetric = 'cpuTemp' | 'gpuTemp' | 'cpuLoad' | 'gpuLoad' | 'ramLoad';

@@ -189,7 +189,7 @@ public class RecoverySafetyTests
         var s = Script();
         int safeboot = s.IndexOf("/deletevalue {current} safeboot", StringComparison.Ordinal);
         int ddu = s.IndexOf("Display Driver Uninstaller.exe", StringComparison.Ordinal);
-        int reboot = s.IndexOf("shutdown.exe", StringComparison.Ordinal);
+        int reboot = s.LastIndexOf("shutdown.exe", StringComparison.Ordinal);
         Assert.True(safeboot > 0 && safeboot < ddu && ddu < reboot);
     }
 
@@ -199,7 +199,7 @@ public class RecoverySafetyTests
         var lines = Script().Split("\r\n");
         int start = Array.FindIndex(lines, l => l.StartsWith("start ", StringComparison.Ordinal));
         Assert.Equal("set ZENO_RC=%errorlevel%", lines[start + 1]);
-        Assert.Contains(lines, l => l.StartsWith("echo rc=%ZENO_RC%>", StringComparison.Ordinal) && l.Contains("ran.txt"));
+        Assert.Contains(lines, l => l.StartsWith(">", StringComparison.Ordinal) && l.Contains("ran.txt") && l.EndsWith("echo rc=%ZENO_RC%", StringComparison.Ordinal));
     }
 
     [Theory]

@@ -239,6 +239,7 @@ public sealed class FixTools
             case "run_sfc":
             {
                 RequireAdmin();
+                using var _ = await RepairSlot.EnterAsync("SFC", ct).ConfigureAwait(false);
                 // sfc escreve em UTF-16 quando a saída é redirecionada.
                 var r = await Proc.RunAsync(Proc.SystemExe("sfc.exe"), ["/scannow"], TimeSpan.FromMinutes(45), ct, Encoding.Unicode).ConfigureAwait(false);
                 return RepairResult("SFC", r);
@@ -247,6 +248,7 @@ public sealed class FixTools
             case "run_dism_restorehealth":
             {
                 RequireAdmin();
+                using var _ = await RepairSlot.EnterAsync("DISM", ct).ConfigureAwait(false);
                 var r = await Proc.RunAsync(Proc.SystemExe("dism.exe"), ["/Online", "/Cleanup-Image", "/RestoreHealth"], TimeSpan.FromMinutes(60), ct, Oem).ConfigureAwait(false);
                 return RepairResult("DISM", r);
             }
@@ -254,6 +256,7 @@ public sealed class FixTools
             case "run_chkdsk_scan":
             {
                 RequireAdmin();
+                using var _ = await RepairSlot.EnterAsync("CHKDSK", ct).ConfigureAwait(false);
                 var r = await Proc.RunAsync(Proc.SystemExe("chkdsk.exe"), ["C:", "/scan"], TimeSpan.FromMinutes(60), ct, Oem).ConfigureAwait(false);
                 if (r.TimedOut) throw new ServiceException("timeout", "CHKDSK excedeu o limite de tempo. Resultado inconclusivo; não inicie outro reparo até verificar o estado do disco.\n" + Proc.Tail(CleanProgress(r.Output), 4000));
                 if (r.ExitCode is < 0 or > 3) throw new ServiceException("command_failed", $"CHKDSK terminou com código inesperado {r.ExitCode}.\n" + Proc.Tail(CleanProgress(r.Output), 4000));
@@ -325,8 +328,12 @@ public sealed class FixTools
             {
                 RequireAdmin();
                 var netsh = Proc.SystemExe("netsh.exe");
-                return await _actions.RunAsync("ai", "fix.reset_network_stack", "IA: redefinir a pilha de rede", null, null, async () =>
+                // "int ip reset" apaga IP/DNS fixos. Guarda a configuração antes (no histórico e no resultado) para a pessoa refazer.
+                var staticCfg = NetConfigSnapshot.CaptureStatic();
+                var staticNote = NetConfigSnapshot.Describe(staticCfg);
+                return await _actions.RunAsync("ai", "fix.reset_network_stack", "IA: redefinir a pilha de rede", new { staticConfig = staticCfg }, null, async () =>
                 {
+                    if (staticNote.Length > 0) Log.Info("Reset de rede: havia configuração fixa (guardada no histórico da ação).");
                     var a = await Proc.RunAsync(netsh, ["winsock", "reset"], TimeSpan.FromMinutes(2), ct, Oem).ConfigureAwait(false);
                     string first;
                     try { first = RepairResult("Winsock reset", a); }
@@ -336,7 +343,7 @@ public sealed class FixTools
                     try { second = RepairResult("Redefinição TCP/IP", b); }
                     catch (ServiceException ex) { throw new ServiceException(ex.Code, "Winsock foi redefinido, mas o reset TCP/IP não foi confirmado. A rede pode estar parcialmente alterada; reinicie e verifique a conectividade antes de repetir. " + ex.Message, ex); }
                     return first + "\n" + second;
-                }, x => x + "\nReinicie o PC para concluir.").ConfigureAwait(false);
+                }, x => x + "\nReinicie o PC para concluir." + (staticNote.Length > 0 ? "\n" + staticNote : "")).ConfigureAwait(false);
             }
 
             case "restart_computer":

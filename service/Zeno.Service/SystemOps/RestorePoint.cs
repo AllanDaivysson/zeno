@@ -57,6 +57,10 @@ public static class RestorePoint
         }
     }
 
+    /// <summary>O que uma restauração do Windows faz (mostrado junto com a data do ponto antes da aprovação).</summary>
+    public const string Impact =
+        "Se for preciso restaurar: programas, drivers e atualizações instalados depois dessa data são removidos e configurações do sistema voltam ao estado daquele momento; documentos, fotos e outros arquivos pessoais não são afetados. O PC reinicia durante a restauração.";
+
     private static RestorePointResult Fail(string msg)
     {
         Log.Warn(msg);
@@ -84,10 +88,10 @@ public static class RestorePoint
         }
         bool newPoint = afterUtc != null && (beforeUtc is { } before ? afterUtc > before : afterUtc >= attemptStartedUtc.AddSeconds(-2));
         if (newPoint)
-            return new RestorePointResult(RecoveryStatus.Created, "Ponto de restauração criado.");
+            return new RestorePointResult(RecoveryStatus.Created, $"Ponto de restauração criado ({afterUtc!.Value.ToLocalTime():dd/MM/yyyy HH:mm:ss}, horário local). " + Impact);
         if (beforeUtc is { } b && nowUtc - b < WindowsThrottle && nowUtc >= b)
             return new RestorePointResult(RecoveryStatus.RecentExists,
-                $"O Windows não criou um ponto novo porque já existe um recente (de {b.ToLocalTime():dd/MM/yyyy HH:mm:ss}, horário local); esse ponto será usado para desfazer. A restauração também pode desfazer alterações feitas depois dessa data.");
+                $"O Windows não criou um ponto novo porque já existe um recente (de {b.ToLocalTime():dd/MM/yyyy HH:mm:ss}, horário local); esse ponto será usado para desfazer. A restauração também pode desfazer alterações feitas depois dessa data. " + Impact);
         return new RestorePointResult(RecoveryStatus.Failed, "O Windows não criou o ponto de restauração. Verifique se a Proteção do Sistema está ativada para a unidade C:.");
     }
 
