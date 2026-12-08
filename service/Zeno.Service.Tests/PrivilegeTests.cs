@@ -237,6 +237,10 @@ public class PrivilegeTests
     }
 
     [Fact]
+    public void Inicio_automatico_migrado_aponta_para_a_interface_minimizada() =>
+        Assert.Equal("\"C:\\Program Files\\Zeno\\zeno.exe\" --minimized", MonitorTask.RunCommand(@"C:\Program Files\Zeno"));
+
+    [Fact]
     public void Monitor_so_aceita_o_zeno_exe_da_mesma_pasta()
     {
         var dir = @"C:\Program Files\Zeno";

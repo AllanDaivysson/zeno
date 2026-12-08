@@ -1,20 +1,13 @@
 //! Build script: embute o manifest do Windows.
 //!
-//! Em builds de release o executável pede elevação (`requireAdministrator`), pois os sensores de
-//! baixo nível, o Windows Update Agent e o PresentMon (ETW) exigem privilégios de administrador.
-//! Em builds de debug (`tauri dev`) o manifest usa `asInvoker`: assim o `cargo run` não falha com
-//! ERROR_ELEVATION_REQUIRED (740); para testar com sensores completos em dev, abra o terminal
-//! como administrador. Os dois manifests mantêm a dependência do Common-Controls v6 que o Tauri usa.
+//! A interface roda sem administrador (`asInvoker`) em debug e release. Sensores, PresentMon e
+//! diagnósticos vêm do monitor elevado (tarefa agendada criada pelo instalador); operações que
+//! alteram o Windows abrem o auxiliar com UAC. Ver docs/ARQUITETURA-PRIVILEGIOS.md.
+//! O manifest mantém a dependência do Common-Controls v6 que o Tauri usa.
 
 fn main() {
-    let profile = std::env::var("PROFILE").unwrap_or_default();
-    let manifest = if profile == "release" {
-        include_str!("windows-app-manifest.xml")
-    } else {
-        include_str!("windows-app-manifest.dev.xml")
-    };
+    let manifest = include_str!("windows-app-manifest.xml");
     println!("cargo:rerun-if-changed=windows-app-manifest.xml");
-    println!("cargo:rerun-if-changed=windows-app-manifest.dev.xml");
     let windows = tauri_build::WindowsAttributes::new().app_manifest(manifest);
     // Gera permissões `allow-<comando>` para os comandos do app; cada janela só recebe as suas
     // (ver capabilities/main.json e capabilities/overlay.json).

@@ -26,7 +26,15 @@ if (args.Contains("--install-task") || args.Contains("--uninstall-task"))
     try
     {
         if (args.Contains("--install-task")) Zeno.Service.SystemOps.MonitorTask.Install(AppContext.BaseDirectory);
-        else Log.Info($"Tarefas do monitor removidas: {Zeno.Service.SystemOps.MonitorTask.UninstallAll()}.");
+        else
+        {
+            Log.Info($"Tarefas do monitor removidas: {Zeno.Service.SystemOps.MonitorTask.UninstallAll()}.");
+            // Desinstalação com limpeza de driver agendada: desfaz Modo Seguro, RunOnce e a política do Windows Update.
+            var dir = AppPaths.DataDir();
+            var gpu = new Zeno.Service.Gpu.GpuDriverService(new SwitchableSink(), new Zeno.Service.Data.ActionLog(Path.Combine(dir, "zeno.db"), dir), dir);
+            var cancel = gpu.DduCancelAsync("uninstall", CancellationToken.None).GetAwaiter().GetResult();
+            Log.Info("Desinstalação: " + cancel.Message);
+        }
         return 0;
     }
     catch (Exception ex)

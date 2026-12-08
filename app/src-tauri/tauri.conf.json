@@ -60,7 +60,8 @@
       "nsis": {
         "installMode": "perMachine",
         "languages": ["PortugueseBR"],
-        "displayLanguageSelector": false
+        "displayLanguageSelector": false,
+        "installerHooks": "./windows/hooks.nsh"
       }
     }
   }

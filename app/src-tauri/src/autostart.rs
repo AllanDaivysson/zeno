@@ -1,7 +1,13 @@
-//! "Iniciar com o Windows" via Tarefa Agendada.
+//! "Iniciar com o Windows".
 //!
-//! Como o app exige administrador, uma entrada em `Run` do registro dispararia o UAC a cada
-//! logon. A tarefa agendada com "executar com privilégios mais altos" inicia elevado sem prompt.
+//! A interface roda sem administrador (o monitor elevado tem tarefa própria, criada pelo
+//! instalador), então o início automático é a entrada `Zeno` em `HKCU\...\Run`.
+//!
+//! Legado: versões que exigiam administrador usavam uma tarefa agendada `Zeno` com "executar com
+//! privilégios mais altos". O instalador migra essa tarefa para a chave `Run`; se ela ainda
+//! existir, continua valendo como "ligado" e desligar tenta removê-la.
+//!
+//! Formato da tarefa legada:
 //! A tarefa é criada com `schtasks /Create /XML` para poder desligar o limite de 72h de execução
 //! e as restrições de bateria que o `/SC ONLOGON` simples manteria; equivale a
 //! `schtasks /Create /TN "Zeno" /TR "\"<exe>\" --minimized" /SC ONLOGON /RL HIGHEST /F`.
@@ -140,15 +146,75 @@ fn task_exists() -> bool {
         .unwrap_or(false)
 }
 
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "Zeno";
+
+fn reg(args: &[&str]) -> std::io::Result<Output> {
+    let mut cmd = Command::new("reg.exe");
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.output()
+}
+
+/// Valor gravado em `Run`: o executável entre aspas e `--minimized`.
+pub fn run_command(exe: &Path) -> String {
+    format!("\"{}\" --minimized", exe.to_string_lossy())
+}
+
+fn run_value_exists() -> bool {
+    reg(&["query", RUN_KEY, "/v", RUN_VALUE]).map(|o| o.status.success()).unwrap_or(false)
+}
+
+fn set_run_value() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Não foi possível localizar o executável: {e}"))?;
+    let out = reg(&["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &run_command(&exe), "/f"])
+        .map_err(|e| format!("Falha ao executar o reg: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("O Windows recusou gravar o início automático: {}", output_message(&out)))
+    }
+}
+
+fn delete_run_value() -> Result<(), String> {
+    if !run_value_exists() {
+        return Ok(());
+    }
+    let out = reg(&["delete", RUN_KEY, "/v", RUN_VALUE, "/f"]).map_err(|e| format!("Falha ao executar o reg: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("O Windows recusou remover o início automático: {}", output_message(&out)))
+    }
+}
+
+fn autostart_enabled() -> bool {
+    run_value_exists() || task_exists()
+}
+
 #[tauri::command]
 pub async fn set_autostart(enabled: bool) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
         if enabled {
-            create_task()?;
+            if crate::privilege::is_elevated() {
+                // Interface aberta como administrador (legado): a tarefa evita o UAC a cada logon.
+                create_task()?;
+            } else if !task_exists() {
+                set_run_value()?;
+            }
         } else {
-            delete_task()?;
+            delete_run_value()?;
+            if task_exists() {
+                delete_task().map_err(|e| {
+                    format!("{e} A tarefa antiga \"Zeno\" foi criada como administrador; reinstalar o Zeno a converte automaticamente.")
+                })?;
+            }
         }
-        Ok(task_exists())
+        Ok(autostart_enabled())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -156,7 +222,7 @@ pub async fn set_autostart(enabled: bool) -> Result<bool, String> {
 
 #[tauri::command]
 pub async fn get_autostart() -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(task_exists)
+    tauri::async_runtime::spawn_blocking(autostart_enabled)
         .await
         .map_err(|e| e.to_string())
 }
@@ -164,6 +230,14 @@ pub async fn get_autostart() -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comando_do_run_tem_aspas_e_minimized() {
+        assert_eq!(
+            run_command(Path::new(r"C:\Program Files\Zeno\zeno.exe")),
+            r#""C:\Program Files\Zeno\zeno.exe" --minimized"#
+        );
+    }
 
     #[test]
     fn xml_escapa_e_inclui_minimized() {

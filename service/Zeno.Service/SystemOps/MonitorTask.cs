@@ -102,7 +102,35 @@ public static class MonitorTask
             try { File.Delete(tmp); } catch (IOException) { }
         }
         Log.Info("Tarefa do monitor criada.");
+        MigrateLegacyAutostart(baseDir);
         return new { ok = true, message = "Monitor do Zeno configurado. Ele inicia sozinho ao entrar no Windows." };
+    }
+
+    public const string LegacyAutostartTask = "Zeno";
+    public const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+
+    /// <summary>Valor de Run equivalente à tarefa legada (testável).</summary>
+    internal static string RunCommand(string baseDir) => $"\"{Path.Combine(baseDir, "zeno.exe")}\" --minimized";
+
+    /// <summary>
+    /// Versões antigas iniciavam a interface elevada por uma tarefa "Zeno" (HighestAvailable). Com a interface sem
+    /// administrador, troca por HKCU\...\Run do mesmo usuário. Sem a tarefa, não mexe em nada.
+    /// </summary>
+    internal static void MigrateLegacyAutostart(string baseDir)
+    {
+        try
+        {
+            var q = Proc.RunAsync(Proc.SystemExe("schtasks.exe"), ["/Query", "/TN", LegacyAutostartTask], TimeSpan.FromSeconds(30), CancellationToken.None).GetAwaiter().GetResult();
+            if (q.ExitCode != 0) return;
+            using (var run = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RunKey))
+                run.SetValue("Zeno", RunCommand(baseDir), Microsoft.Win32.RegistryValueKind.String);
+            var d = Proc.RunAsync(Proc.SystemExe("schtasks.exe"), ["/Delete", "/TN", LegacyAutostartTask, "/F"], TimeSpan.FromSeconds(30), CancellationToken.None).GetAwaiter().GetResult();
+            Log.Info(d.ExitCode == 0 ? "Início automático migrado da tarefa antiga para HKCU Run." : "Início automático gravado em HKCU Run; a tarefa antiga não pôde ser removida.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            Log.Warn("Migração do início automático: " + ex.Message);
+        }
     }
 
     /// <summary>Remove as tarefas do monitor de todos os usuários (desinstalação). Exige administrador.</summary>
