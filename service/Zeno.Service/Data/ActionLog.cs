@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Zeno.Service.Protocol;
+using Zeno.Service.Util;
 
 namespace Zeno.Service.Data;
 
@@ -32,6 +33,43 @@ public sealed class ActionLog
                               params TEXT, result TEXT, undoable INTEGER NOT NULL, undone INTEGER NOT NULL DEFAULT 0, undo TEXT);
                             CREATE INDEX IF NOT EXISTS ix_actions_t ON actions(t);";
         cmd.ExecuteNonQuery();
+        cmd.CommandText = "SELECT COUNT(*) FROM pragma_table_info('actions') WHERE name='sig'";
+        if (Convert.ToInt64(cmd.ExecuteScalar()) == 0)
+        {
+            cmd.CommandText = "ALTER TABLE actions ADD COLUMN sig TEXT";
+            cmd.ExecuteNonQuery();
+        }
+        SignLegacyOnce(c);
+    }
+
+    private const string Purpose = "action.undo";
+
+    /// <summary>Assinatura do que o desfazer usa: o processo elevado só desfaz o que ele mesmo gravou.</summary>
+    internal static string?[] SignedParts(string id, string action, string? title, string undoJson) => [id, action, title, undoJson];
+
+    /// <summary>
+    /// Atualização a partir de versão sem assinatura: o primeiro processo elevado assina os registros existentes,
+    /// uma única vez (marca na pasta protegida). Registros sem assinatura criados depois disso são recusados.
+    /// </summary>
+    private static void SignLegacyOnce(SqliteConnection c)
+    {
+        if (!Integrity.Available || !Integrity.TryClaimOnce("actions-legacy-signed")) return;
+        var rows = new List<(string Id, string Action, string? Title, string Undo)>();
+        using (var q = c.CreateCommand())
+        {
+            q.CommandText = "SELECT id,action,title,undo FROM actions WHERE undo IS NOT NULL AND sig IS NULL";
+            using var r = q.ExecuteReader();
+            while (r.Read()) rows.Add((r.GetString(0), r.GetString(1), r.IsDBNull(2) ? null : r.GetString(2), r.GetString(3)));
+        }
+        foreach (var row in rows)
+        {
+            using var u = c.CreateCommand();
+            u.CommandText = "UPDATE actions SET sig=$s WHERE id=$id";
+            u.Parameters.AddWithValue("$id", row.Id);
+            u.Parameters.AddWithValue("$s", Integrity.Sign(Purpose, SignedParts(row.Id, row.Action, row.Title, row.Undo))!);
+            u.ExecuteNonQuery();
+        }
+        if (rows.Count > 0) Log.Info($"Registros de desfazer de versões anteriores assinados: {rows.Count}.");
     }
 
     private SqliteConnection Open()
@@ -54,7 +92,9 @@ public sealed class ActionLog
         if (undoJson != null) File.WriteAllText(Path.Combine(_undoDir, id + ".json"), undoJson);
         using var c = Open();
         using var cmd = c.CreateCommand();
-        cmd.CommandText = "INSERT INTO actions(id,t,origin,action,title,params,result,undoable,undo) VALUES ($id,$t,$o,$a,$ti,$p,NULL,$u,$ud)";
+        cmd.CommandText = "INSERT INTO actions(id,t,origin,action,title,params,result,undoable,undo,sig) VALUES ($id,$t,$o,$a,$ti,$p,NULL,$u,$ud,$sig)";
+        var sig = undoJson == null ? null : Integrity.Sign(Purpose, SignedParts(id, action, title, undoJson));
+        cmd.Parameters.AddWithValue("$sig", (object?)sig ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$id", id);
         cmd.Parameters.AddWithValue("$t", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         cmd.Parameters.AddWithValue("$o", origin == "ai" ? "ai" : "user");
@@ -127,6 +167,24 @@ public sealed class ActionLog
 
     public ActionRecord? Find(string id) => List(int.MaxValue).FirstOrDefault(a => a.Id == id);
 
+    private (string Action, string? Title, bool Undoable, bool Undone, string? Undo, string? Sig)? Row(string id)
+    {
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT action,title,undoable,undone,undo,sig FROM actions WHERE id=$id";
+        cmd.Parameters.AddWithValue("$id", id);
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return null;
+        return (r.GetString(0), r.IsDBNull(1) ? null : r.GetString(1), r.GetInt64(2) != 0, r.GetInt64(3) != 0,
+            r.IsDBNull(4) ? null : r.GetString(4), r.IsDBNull(5) ? null : r.GetString(5));
+    }
+
+    private static bool Authentic(string id, (string Action, string? Title, bool Undoable, bool Undone, string? Undo, string? Sig) row) =>
+        row.Undo != null && Integrity.Verify(row.Sig, Purpose, SignedParts(id, row.Action, row.Title, row.Undo));
+
+    /// <summary>Título para a confirmação nativa, só se o registro estiver íntegro (senão o desfazer será recusado).</summary>
+    public string? VerifiedTitle(string id) => Row(id) is { } row && Authentic(id, row) ? row.Title ?? row.Action : null;
+
     /// <summary>Há desfazer registrado para este tipo de ação?</summary>
     public bool HasUndo(string action) => _undo.ContainsKey(action);
 
@@ -135,25 +193,18 @@ public sealed class ActionLog
         await _undoGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            string action, title;
-            string? undoJson;
-            bool undoable, undone;
-            using (var c = Open())
-            using (var cmd = c.CreateCommand())
-            {
-                cmd.CommandText = "SELECT action,title,undoable,undone,undo FROM actions WHERE id=$id";
-                cmd.Parameters.AddWithValue("$id", id);
-                using var r = cmd.ExecuteReader();
-                if (!r.Read()) throw new ServiceException("not_found", "Ação não encontrada no histórico.");
-                action = r.GetString(0);
-                title = r.IsDBNull(1) ? action : r.GetString(1);
-                undoable = r.GetInt64(2) != 0;
-                undone = r.GetInt64(3) != 0;
-                undoJson = r.IsDBNull(4) ? null : r.GetString(4);
-            }
-            if (undone) throw new ServiceException("already_undone", "Esta ação já foi desfeita.");
-            if (!undoable || undoJson == null || !_undo.TryGetValue(action, out var handler))
+            var row = Row(id) ?? throw new ServiceException("not_found", "Ação não encontrada no histórico.");
+            string action = row.Action, title = row.Title ?? row.Action;
+            string? undoJson = row.Undo;
+            if (row.Undone) throw new ServiceException("already_undone", "Esta ação já foi desfeita.");
+            if (!row.Undoable || undoJson == null || !_undo.TryGetValue(action, out var handler))
                 throw new ServiceException("not_undoable", "Esta ação não pode ser desfeita automaticamente.");
+            // O desfazer roda como administrador com dados de uma pasta que qualquer programa da conta altera:
+            // só vale o que um processo elevado do Zeno assinou.
+            if (!Authentic(id, row))
+                throw new ServiceException("integrity_failed", Integrity.Available
+                    ? "O registro para desfazer esta ação foi alterado fora do Zeno (ou é de uma versão sem proteção) e não será usado. Desfaça pelas configurações do Windows ou com um ponto de restauração."
+                    : "Desfazer exige o Zeno com permissão de administrador.");
 
             using var doc = JsonDocument.Parse(undoJson);
             string msg;

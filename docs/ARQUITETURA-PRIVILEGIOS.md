@@ -70,12 +70,22 @@ ficam indisponíveis e a interface mostra "Configuração incompleta" com o bot�
 
 ## Riscos que continuam
 
-- **Estado gravável pelo usuário lido por código elevado.** `%LOCALAPPDATA%\Zeno` (banco, `settings.json`,
-  `undo/*.json`) é da conta do usuário; um programa malicioso da conta pode alterá-lo. O auxiliar usa esse
-  estado em `actions.undo` (estado anterior gravado) e `fix.approve` (ferramenta e parâmetros da ação). A
-  confirmação nativa mostra o que será feito, mas parâmetros detalhados (por exemplo, valores de registro de
-  um desfazer) não aparecem todos. Mitigação futura: mover o estado de desfazer e das ações aprovadas para
-  `%ProgramData%\Zeno\secure` (já usado pelo DDU).
+- **Estado gravável pelo usuário lido por código elevado (corrigido).** `%LOCALAPPDATA%\Zeno` é da conta do
+  usuário. O que o código elevado usa de lá é assinado com HMAC-SHA256 (`Util/Integrity.cs`) por uma chave em
+  `%ProgramData%\Zeno\secure\keys\integrity.key`, legível só por SYSTEM e Administradores:
+  - estado para desfazer (`actions.undo`, coluna `sig`: id, ação, título e dados);
+  - estado anterior do Modo Jogo (`gamemode.revert`);
+  - ações pendentes da correção com IA (execução, ferramenta, parâmetros e risco calculado).
+
+  Registro alterado, inserido por fora ou sem assinatura é recusado (`integrity_failed`) antes de qualquer
+  alteração, e a confirmação nativa avisa que será recusado. O título, o risco e os parâmetros mostrados na
+  confirmação de uma ação da IA vêm do registro assinado e do catálogo, não do passo exibido na tela.
+  Na atualização, o primeiro processo elevado assina **uma vez** os registros de desfazer e o estado do Modo
+  Jogo que já existiam (marca na pasta protegida); um registro adulterado **antes** dessa primeira execução
+  seria aceito. Correções com IA que estavam aguardando aprovação durante a atualização não são migradas: a
+  ação é recusada e é preciso iniciar outra. No modo limitado (sem o monitor) a correção com IA roda sem
+  elevação e sem chave: as ações que ela pede não podem ser aprovadas até concluir a configuração. Ainda não assinados (impacto menor): a marca "já desfeito" (permite desfazer de novo
+  um registro legítimo) e o caminho do executável de um jogo (o monitor só extrai ícone e nome do produto dele).
 - **Interface comprometida pode pedir operações.** Ela continua conseguindo abrir o auxiliar; a proteção é o
   UAC mais a confirmação nativa, que a pessoa precisa ler.
 - **Conta padrão com credenciais de administrador** (UAC pedindo usuário e senha de outra conta): o auxiliar e o

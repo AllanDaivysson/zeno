@@ -113,6 +113,20 @@ internal sealed class PendingTool
 
     /// <summary>A pessoa consentiu explicitamente em executar SEM ponto de restauração.</summary>
     public bool ConsentWithoutRecovery { get; set; }
+
+    /// <summary>
+    /// Assinatura do processo elevado que registrou o pedido da IA (ferramenta, parâmetros e risco calculado).
+    /// O banco fica numa pasta que qualquer programa da conta altera; sem assinatura válida a ação não executa.
+    /// </summary>
+    public string? Sig { get; set; }
+
+    private const string Purpose = "fix.action";
+
+    private string?[] Parts(string runId) => [runId, Id, Name, JsonSerializer.Serialize(Input), Risk.ToString()];
+
+    public void SignFor(string runId) => Sig = Integrity.Sign(Purpose, Parts(runId));
+
+    public bool IsAuthentic(string runId) => Integrity.Verify(Sig, Purpose, Parts(runId));
 }
 
 /// <summary>
@@ -425,6 +439,10 @@ public sealed class FixService
         var p = s.Pending.FirstOrDefault(x => x.Id == actionId) ?? throw new ServiceException("not_found", "Ação não encontrada ou já decidida.");
         if (FixTools.Find(p.Name)?.Kind == ToolKind.Manual) throw new ServiceException("invalid_params", "Use fix.manualDone para ações manuais.");
         if (!SingleActionMode) throw new InvalidOperationException("ApproveAndRunAsync só no auxiliar.");
+        if (!p.IsAuthentic(runId))
+            throw new ServiceException("integrity_failed", p.Sig == null
+                ? "Esta ação foi registrada sem a proteção do monitor do Zeno (configuração incompleta ou versão anterior) e não será executada. Conclua a configuração e inicie uma nova correção."
+                : "O registro desta ação foi alterado fora do Zeno e não será executado. Inicie uma nova correção.");
         _onlyActionId = actionId;
         ApplyDecision(p, true, withoutRestorePoint, acceptRecentRestorePoint);
         Save(s, emit: false);
@@ -444,11 +462,19 @@ public sealed class FixService
     public object Reject(string runId, string actionId) => Approve(runId, actionId, approved: false);
 
     /// <summary>Título e explicação da ação, para a confirmação nativa do auxiliar.</summary>
+    /// <summary>
+    /// Para a confirmação nativa: título do catálogo, risco e motivo tirados do registro ASSINADO (não do passo
+    /// exibido, que não é assinado). Registro alterado = null (a confirmação avisa e a execução é recusada).
+    /// </summary>
     public (string Title, string? Detail, string? Risk)? Describe(string runId, string actionId)
     {
-        var s = Load(runId);
-        var step = s?.Run.Steps.FirstOrDefault(x => x.ActionId == actionId && x.Kind == "action");
-        return step == null ? null : (step.Title, step.Detail, step.Risk);
+        var p = Load(runId)?.Pending.FirstOrDefault(x => x.Id == actionId);
+        if (p == null || !p.IsAuthentic(runId) || FixTools.Find(p.Name) is not { } def) return null;
+        string? why = p.Input.TryGetProperty(FixTools.ExplanationProp, out var e) && e.ValueKind == JsonValueKind.String ? e.GetString() : null;
+        var args = p.Input.ValueKind == JsonValueKind.Object
+            ? string.Join(", ", p.Input.EnumerateObject().Where(x => x.Name != FixTools.ExplanationProp).Select(x => $"{x.Name}={Proc.Truncate(x.Value.ToString(), 80)}"))
+            : "";
+        return (args.Length > 0 ? $"{def.TitlePt} ({args})" : def.TitlePt, why, RiskPolicy.Wire(p.Risk));
     }
 
     // ================================================================== laço
@@ -607,6 +633,20 @@ public sealed class FixService
                 s.Run.Status = "waiting_manual";
                 Save(s);
                 return true;
+            }
+
+            // Processo elevado: só executa o que um processo elevado do Zeno registrou (banco alterável pela conta).
+            if (Integrity.Available && !p.IsAuthentic(s.Run.RunId))
+            {
+                p.Result = "Ação recusada: o registro foi alterado fora do Zeno ou é de uma versão anterior. Não foi executada.";
+                p.IsError = true;
+                if (step != null)
+                {
+                    step.State = "failed";
+                    step.Output = "Recusada por segurança: o registro desta ação foi alterado fora do Zeno (ou é de uma versão anterior). Inicie uma nova correção.";
+                }
+                Save(s);
+                continue;
             }
 
             // O risco vem do catálogo (p.Risk calculado pelo serviço), nunca do que a IA escreveu.
@@ -960,6 +1000,7 @@ public sealed class FixService
             }
 
             pending.Risk = _tools.EffectiveRisk(def!, input);
+            pending.SignFor(s.Run.RunId);
             if (def!.Kind == ToolKind.Finish) continue;
             string? explanation = input.TryGetProperty(FixTools.ExplanationProp, out var ex) && ex.ValueKind == JsonValueKind.String ? ex.GetString() : null;
             var step = new FixStep

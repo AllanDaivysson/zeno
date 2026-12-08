@@ -38,7 +38,7 @@ public static partial class OperationPrompt
             case "fix.approve":
             {
                 var a = S("runId") is { } run && S("actionId") is { } act ? fixAction(run, act) : null;
-                sb.AppendLine(a is { } x ? $"Ação: {Clean(x.Title)}" + (x.Risk != null ? $" (risco: {x.Risk})" : "") : "Ação: (não encontrada no histórico local)");
+                sb.AppendLine(a is { } x ? $"Ação: {Clean(x.Title)}" + (x.Risk != null ? $" (risco: {x.Risk})" : "") : "Ação: não encontrada, alterada fora do Zeno ou sem proteção. Se você continuar, o Zeno vai recusar.");
                 if (a?.Detail is { Length: > 0 } d) sb.AppendLine($"Motivo dado pela IA: {Trim(Clean(d), 300)}");
                 if (B("withoutRestorePoint") == true) sb.AppendLine("ATENÇÃO: SEM ponto de restauração.");
                 if (B("acceptRecentRestorePoint") == true) sb.AppendLine("Usa um ponto de restauração anterior (restaurar desfaz também o que mudou depois dele).");
@@ -51,7 +51,11 @@ public static partial class OperationPrompt
                 break;
             case "drivers.install": sb.AppendLine($"Atualizações selecionadas: {Count("updateIds")}"); break;
             case "net.dns.set": sb.AppendLine($"DNS: {S("provider")}"); break;
-            case "actions.undo": sb.AppendLine($"Desfazer: {(S("id") is { } id ? actionTitle(id) ?? id : "?")}"); break;
+            case "actions.undo":
+                sb.AppendLine(S("id") is { } id && actionTitle(id) is { } t
+                    ? $"Desfazer: {Clean(t)}"
+                    : "Desfazer: registro alterado fora do Zeno ou sem proteção. Se você continuar, o Zeno vai recusar.");
+                break;
             case "gamemode.apply":
                 sb.AppendLine($"Ajustes: {Count("items")}" + (Count("closeApps") > 0 ? $"; programas que serão FECHADOS: {Count("closeApps")}" : ""));
                 break;

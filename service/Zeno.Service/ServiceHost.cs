@@ -82,7 +82,7 @@ public sealed class ServiceHost : IDisposable
 
     /// <summary>Texto da confirmação nativa do auxiliar para esta requisição.</summary>
     public string DescribeOperation(string method, System.Text.Json.JsonElement? prms) =>
-        OperationPrompt.Build(method, prms, (run, act) => _fix.Describe(run, act), id => _actions.Find(id)?.Title);
+        OperationPrompt.Build(method, prms, (run, act) => _fix.Describe(run, act), id => _actions.VerifiedTitle(id));
 
     public void Start()
     {

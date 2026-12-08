@@ -24,6 +24,50 @@ public sealed partial class GameModeService
     public static readonly string[] ItemIds = { "ultimatePowerPlan", "windowsGameMode", "hags", "closeBackgroundApps", "clearShaderCache", "disableXboxGameBarCapture" };
 
     private const string KvState = "gamemode.saved";
+    private const string KvStateSig = "gamemode.saved.sig";
+    private const string Purpose = "gamemode.saved";
+
+    /// <summary>
+    /// Estado anterior ao Modo Jogo, assinado (ver <see cref="Integrity"/>): o desativar roda como administrador
+    /// e restaura valores de registro em HKLM a partir dele. Estado alterado fora do Zeno é recusado.
+    /// </summary>
+    private Saved? LoadSaved(bool forRestore)
+    {
+        var json = _db.GetValue(KvState);
+        if (json == null) return null;
+        if (!Integrity.Verify(_db.GetValue(KvStateSig), Purpose, json))
+        {
+            if (forRestore)
+                throw new ServiceException("integrity_failed", Integrity.Available
+                    ? "O estado salvo do Modo Jogo foi alterado fora do Zeno (ou é de uma versão sem proteção) e não será usado. Ajuste plano de energia e Game Bar pelas configurações do Windows."
+                    : "Desativar o Modo Jogo exige o Zeno com permissão de administrador.");
+            Log.Warn("Estado do Modo Jogo sem assinatura válida; ignorado.");
+            return null;
+        }
+        return JsonSerializer.Deserialize<Saved>(json, Json.Options);
+    }
+
+    private void StoreSaved(Saved saved)
+    {
+        var json = JsonSerializer.Serialize(saved, Json.Options);
+        _db.SetValue(KvState, json);
+        if (Integrity.Sign(Purpose, json) is { } sig) _db.SetValue(KvStateSig, sig);
+        else _db.DeleteValue(KvStateSig);
+    }
+
+    private void ClearSaved()
+    {
+        _db.DeleteValue(KvState);
+        _db.DeleteValue(KvStateSig);
+    }
+
+    /// <summary>Atualização a partir de versão sem assinatura: assina o estado existente uma única vez.</summary>
+    private void SignLegacyOnce()
+    {
+        if (_db.GetValue(KvState) is not { } json || _db.GetValue(KvStateSig) != null) return;
+        if (!Integrity.Available || !Integrity.TryClaimOnce("gamemode-legacy-signed")) return;
+        _db.SetValue(KvStateSig, Integrity.Sign(Purpose, json)!);
+    }
     private const string KvUltimate = "power.ultimateGuid";
     private const string GameBarPath = @"Software\Microsoft\GameBar";
     private const string GraphicsDriversPath = @"SYSTEM\CurrentControlSet\Control\GraphicsDrivers";
@@ -65,6 +109,7 @@ public sealed partial class GameModeService
         _db = db;
         _actions = actions;
         _actions.RegisterUndo("gamemode.apply", (data, ct) => Task.FromResult(RestoreSaved(data.Deserialize<Saved>(Json.Options)!).Message));
+        SignLegacyOnce();
     }
 
     private sealed record Saved(Guid? PowerPlan, RegSnap? GameMode, RegSnap? Hags, RegSnap? GameDvr, RegSnap? AppCapture, string AppliedAt);
@@ -147,7 +192,7 @@ public sealed partial class GameModeService
         if (needsAdmin && !Native.IsAdministrator()) throw new ServiceException("not_admin", "Ligar o agendamento de GPU exige o Zeno rodando como administrador.");
 
         // Estado anterior: se já há um salvo (Modo Jogo já ativo), preserva o original e só completa o que faltar.
-        var prev = _db.GetValue(KvState) is { } json ? JsonSerializer.Deserialize<Saved>(json, Json.Options) : null;
+        var prev = LoadSaved(forRestore: false);
         var saved = new Saved(
             prev?.PowerPlan ?? (items.Contains("ultimatePowerPlan") ? PowerPlans.Active() : null),
             prev?.GameMode ?? (items.Contains("windowsGameMode") ? RegSnap.Capture("HKCU", GameBarPath, "AutoGameModeEnabled") : null),
@@ -155,7 +200,7 @@ public sealed partial class GameModeService
             prev?.GameDvr ?? (items.Contains("disableXboxGameBarCapture") ? RegSnap.Capture("HKCU", GameConfigStorePath, "GameDVR_Enabled") : null),
             prev?.AppCapture ?? (items.Contains("disableXboxGameBarCapture") ? RegSnap.Capture("HKCU", GameDvrPath, "AppCaptureEnabled") : null),
             prev?.AppliedAt ?? Iso.Now());
-        _db.SetValue(KvState, JsonSerializer.Serialize(saved, Json.Options));
+        StoreSaved(saved);
 
         var id = _actions.Begin(origin, "gamemode.apply", "Ativar Modo Jogo", new { items, closeApps }, saved);
         var results = new List<GameModeItemResult>();
@@ -211,8 +256,8 @@ public sealed partial class GameModeService
 
     public GameModeResult Revert(string origin)
     {
-        var json = _db.GetValue(KvState) ?? throw new ServiceException("not_active", "O Modo Jogo não está ativo.");
-        var saved = JsonSerializer.Deserialize<Saved>(json, Json.Options)!;
+        if (_db.GetValue(KvState) == null) throw new ServiceException("not_active", "O Modo Jogo não está ativo.");
+        var saved = LoadSaved(forRestore: true)!;
         var id = _actions.Begin(origin, "gamemode.revert", "Desativar Modo Jogo", null, null);
         var r = RestoreSaved(saved);
         _actions.Complete(id, r.Message);
@@ -249,7 +294,7 @@ public sealed partial class GameModeService
             s.GameDvr?.Restore();
             s.AppCapture?.Restore();
         }, "Gravação da Game Bar como antes.");
-        _db.DeleteValue(KvState);
+        ClearSaved();
         var msg = "Configurações anteriores restauradas. Apps fechados e cache limpo não têm como desfazer.";
         if (results.Any(r => !r.Ok)) msg = "Restauração parcial: " + string.Join(" ", results.Where(r => !r.Ok).Select(r => r.Message));
         return (msg, results, reboot);
