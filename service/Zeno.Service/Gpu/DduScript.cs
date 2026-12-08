@@ -20,6 +20,9 @@ public static class DduScript
         return "\"" + path + "\"";
     }
 
+    /// <summary>Tempo máximo do DDU antes do reinício forçado (o boot seguinte já é o Windows normal).</summary>
+    public const int WatchdogSeconds = 3600;
+
     public static string Build(Options o)
     {
         foreach (var a in o.DduArgs)
@@ -28,23 +31,53 @@ public static class DduScript
         var bcd = Quote(Path.Combine(o.SystemDir, "bcdedit.exe"));
         var shutdown = Quote(Path.Combine(o.SystemDir, "shutdown.exe"));
         var log = Quote(o.LogFile);
+        var marker = Quote(o.RanMarker);
         var sb = new StringBuilder();
-        sb.Append("@echo off\r\n");
-        sb.Append("chcp 65001 >nul\r\n");
-        sb.Append($"echo [%date% %time%] Zeno: inicio da limpeza >> {log}\r\n");
+        void L(string line) => sb.Append(line).Append("\r\n");
+        // Redirecionamento SEMPRE no começo da linha: em "echo rc=1> x" o cmd lê "1>" como o handle 1 ("=" separa palavras).
+        L("@echo off");
+        L("chcp 65001 >nul");
+        L($">> {log} echo [%date% %time%] Zeno: inicio da limpeza");
         // 1) Sair do Modo Seguro no próximo boot ANTES de qualquer outra coisa.
-        sb.Append($"{bcd} /deletevalue {{current}} safeboot >> {log} 2>&1\r\n");
+        L($"{bcd} /deletevalue {{current}} safeboot >> {log} 2>&1");
+        // Sem conseguir agendar a saída do Modo Seguro: não roda o DDU, não reinicia em ciclo e AVISA na tela.
+        L("if errorlevel 1 (");
+        L($"  >> {log} echo [%date% %time%] Zeno: falha ao remover safeboot; DDU nao executado");
+        L($"  > {marker} echo safeboot_failed");
+        L("  echo.");
+        L("  echo Zeno: nao foi possivel tirar o Windows do Modo Seguro automaticamente. O driver NAO foi removido.");
+        L("  echo " + AsciiHelp);
+        L("  pause");
+        L("  exit /b 20");
+        L(")");
+        // Marca início antes de abrir o DDU: se travar ou o PC desligar, o próximo boot reporta resultado incerto.
+        L($"> {marker} echo started");
+        // Redirecionamento que falha NÃO altera o %errorlevel% no cmd: confere o arquivo em vez do código.
+        L($"if not exist {marker} (");
+        L($"  >> {log} echo [%date% %time%] Zeno: falha ao gravar marcador; DDU nao executado");
+        L($"  {shutdown} /r /t 5 /c \"Zeno: limpeza cancelada, voltando ao Windows normal\" >> {log} 2>&1");
+        L("  exit /b 21");
+        L(")");
+        // Rede de segurança: se o DDU travar, o PC reinicia sozinho (e o boot seguinte é normal, passo 1).
+        L($"{shutdown} /r /t {WatchdogSeconds} /c \"Zeno: reinicio de seguranca caso a limpeza trave\" >> {log} 2>&1");
         // 2) DDU (start /wait: espera o processo GUI terminar).
-        sb.Append($"start \"\" /wait {Quote(o.DduExe)} {string.Join(' ', o.DduArgs)}\r\n");
+        L($"start \"\" /wait {Quote(o.DduExe)} {string.Join(' ', o.DduArgs)}");
         // Guarda o código já na linha seguinte (qualquer outro comando poderia alterar o %errorlevel%).
-        sb.Append("set ZENO_RC=%errorlevel%\r\n");
-        sb.Append($"echo [%date% %time%] Zeno: DDU terminou com codigo %ZENO_RC% >> {log}\r\n");
+        L("set ZENO_RC=%errorlevel%");
+        L($">> {log} echo [%date% %time%] Zeno: DDU terminou com codigo %ZENO_RC%");
         // 3) Marcador com o código: o serviço sabe que o DDU rodou e se terminou bem.
-        sb.Append($"echo rc=%ZENO_RC%> {Quote(o.RanMarker)}\r\n");
-        // 4) Voltar ao Windows normal.
-        sb.Append($"{shutdown} /r /t 5 /c \"Zeno: limpeza do driver concluida, reiniciando\" >> {log} 2>&1\r\n");
+        L($"> {marker} echo rc=%ZENO_RC%");
+        // 4) Troca o reinício de segurança pelo reinício imediato para o Windows normal.
+        L($"{shutdown} /a >> {log} 2>&1");
+        L($"{shutdown} /r /t 5 /c \"Zeno: limpeza do driver concluida, reiniciando\" >> {log} 2>&1");
         return sb.ToString();
     }
+
+    /// <summary>Ajuda de saída manual sem acentos/aspas (vai para o console do cmd no Modo Seguro).</summary>
+    internal const string AsciiHelp = "Para sair: Win+R, digite msconfig, aba Inicializacao do Sistema, desmarque Inicializacao segura e reinicie.";
+
+    /// <summary>Marcador gravado quando o script não conseguiu tirar o safeboot (o DDU não rodou).</summary>
+    public static bool IsSafeBootFailedMarker(string content) => string.Equals(content.Trim(), "safeboot_failed", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Lê o marcador gravado pelo script: "rc=N" → N. Marcador antigo ("ok") ou ilegível → null (rodou, código desconhecido).
@@ -55,6 +88,8 @@ public static class DduScript
         return t.StartsWith("rc=", StringComparison.Ordinal)
                && int.TryParse(t[3..], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var rc) ? rc : null;
     }
+
+    public static bool IsStartedMarker(string content) => string.Equals(content.Trim(), "started", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Como sair do Modo Seguro à mão, caso o script não rode (mostrado antes do reinício).</summary>
     public const string ManualExitHelp =

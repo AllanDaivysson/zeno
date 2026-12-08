@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
+using System.Management;
 using Microsoft.Win32;
 using Zeno.Service.Data;
 using Zeno.Service.Protocol;
@@ -59,8 +60,17 @@ public sealed partial class GpuDriverService
     }
 
     private string ToolsDir => Path.Combine(_dataDir, "tools");
-    private string DduDir => Path.Combine(ToolsDir, "DDU");
-    private string DduWorkDir => Path.Combine(_dataDir, "ddu");
+    /// <summary>Cópia antiga do DDU (pasta do usuário, sem proteção). Só é usada para mostrar status; nunca executada elevada.</summary>
+    private string LegacyDduDir => Path.Combine(ToolsDir, "DDU");
+    /// <summary>DDU extraído direto do pacote assinado numa pasta que só administradores alteram.</summary>
+    private static string SecureDduDir => SecureDir.PathOf("ddu-tool");
+    private string DduDir => Directory.Exists(SecureDduDir) || Native.IsAdministrator() ? SecureDduDir : LegacyDduDir;
+    private string LegacyDduWorkDir => Path.Combine(_dataDir, "ddu");
+    /// <summary>
+    /// Script, marcador, log e pacote exportado ficam na pasta protegida (o script roda elevado no Modo Seguro).
+    /// Uma limpeza agendada por versão anterior (pasta antiga) continua sendo acompanhada até terminar.
+    /// </summary>
+    private string DduWorkDir => File.Exists(Path.Combine(LegacyDduWorkDir, "pending.json")) ? LegacyDduWorkDir : SecureDir.PathOf("ddu");
     private string PendingPath => Path.Combine(DduWorkDir, "pending.json");
     private string RanMarkerPath => Path.Combine(DduWorkDir, "ran.txt");
     private static string SystemDir => Environment.GetFolderPath(Environment.SpecialFolder.System);
@@ -395,7 +405,8 @@ public sealed partial class GpuDriverService
         if (item.DownloadUrl == null || !Uri.TryCreate(item.DownloadUrl, UriKind.Absolute, out var url) || !url.Host.EndsWith(".nvidia.com", StringComparison.OrdinalIgnoreCase))
             throw new ServiceException("vendor_lookup", "Link de download da NVIDIA indisponível para esta versão.");
 
-        var dest = Path.Combine(_dataDir, "downloads", Path.GetFileName(url.LocalPath));
+        // Elevado, o instalador fica na pasta protegida: nada sem privilégio consegue trocá-lo depois da checagem da assinatura.
+        var dest = Path.Combine(Native.IsAdministrator() ? SecureDir.Ensure("downloads") : Path.Combine(_dataDir, "downloads"), Path.GetFileName(url.LocalPath));
         Progress("download", 10, $"Baixando o driver NVIDIA {version}...");
         await Http.DownloadAsync(url.ToString(), dest, (frac, bytes) =>
             Progress("download", frac < 0 ? 10 : 10 + frac * 50, frac < 0 ? $"Baixando... {bytes / 1048576.0:0} MB" : $"Baixando... {frac * 100:0}%"), ct).ConfigureAwait(false);
@@ -500,15 +511,17 @@ public sealed partial class GpuDriverService
         var page = await Http.GetStringAsync(latest.PageUrl, ct).ConfigureAwait(false);
         var dl = ParseDduDownload(page) ?? throw new ServiceException("ddu_lookup", "Não foi encontrado o link de download na página oficial do DDU. Tente mais tarde.");
 
-        var tmp = Path.Combine(ToolsDir, "DDU-download", Path.GetFileName(new Uri(dl).LocalPath));
+        var tmp = Path.Combine(Native.IsAdministrator() ? SecureDir.Ensure("ddu-download") : Path.Combine(ToolsDir, "DDU-download"), Path.GetFileName(new Uri(dl).LocalPath));
         await Http.DownloadAsync(dl, tmp, (f, b) => Progress("ddu_download", f < 0 ? 10 : 5 + f * 75, f < 0 ? $"Baixando o DDU... {b / 1048576.0:0.0} MB" : $"Baixando o DDU... {f * 100:0}%"),
             ct, referer: latest.PageUrl).ConfigureAwait(false);
         try
         {
             Authenticode.Require(tmp, "DDU", "Wagnardsoft", "Wagnard");
             Progress("ddu_extract", 85, "Assinatura conferida. Extraindo...");
+            if (Native.IsAdministrator()) SecureDir.Ensure("ddu-tool");
             if (Directory.Exists(DduDir)) Directory.Delete(DduDir, true);
-            Directory.CreateDirectory(DduDir);
+            if (Native.IsAdministrator()) SecureDir.Ensure("ddu-tool");
+            else Directory.CreateDirectory(DduDir);
             // O DDU é distribuído como autoextraível 7-Zip: -o<pasta> -y extrai sem perguntas.
             var r = await Proc.RunAsync(tmp, ["-o" + DduDir, "-y"], TimeSpan.FromMinutes(5), ct).ConfigureAwait(false);
             var exe = FindDduExe() ?? throw new ServiceException("ddu_extract", $"Não foi possível extrair o DDU (código {r.ExitCode}).");
@@ -568,13 +581,16 @@ public sealed partial class GpuDriverService
         if (afterwards == "installVersion" && string.IsNullOrEmpty(versionId)) throw new ServiceException("invalid_params", "Escolha a versão a instalar depois da limpeza.");
         if (!Native.IsAdministrator()) throw new ServiceException("not_admin", "A limpeza com DDU precisa que o Zeno rode como administrador.");
         if (File.Exists(PendingPath)) throw new ServiceException("busy", "Já há uma limpeza agendada. Reinicie o PC para concluí-la.");
-        var exe = FindDduExe() ?? throw new ServiceException("ddu_missing", "Baixe o DDU primeiro.");
+        // Só o DDU da pasta protegida roda elevado. A cópia antiga (pasta do usuário) poderia ter sido adulterada.
+        var exe = (Directory.Exists(SecureDduDir) ? Directory.EnumerateFiles(SecureDduDir, "Display Driver Uninstaller.exe", SearchOption.AllDirectories).FirstOrDefault() : null)
+                  ?? throw new ServiceException("ddu_missing", "Baixe o DDU de novo pelo Zeno (como administrador). A cópia anterior ficava numa pasta sem proteção e não é usada por segurança.");
+        Authenticode.Require(exe, "DDU", "Wagnardsoft", "Wagnard");
 
         if (!await _busy.WaitAsync(0, ct).ConfigureAwait(false))
             throw new ServiceException("busy", "Já há uma instalação ou limpeza de driver em andamento.");
         try
         {
-            var args = ResolveDduArgs(DduDir, vendor);
+            var args = ResolveDduArgs(SecureDduDir, vendor);
 
             // 1) ponto de restauração
             if (createRestorePoint)
@@ -586,7 +602,7 @@ public sealed partial class GpuDriverService
             }
 
             // Pacote para reinstalar depois (o DDU apaga os pacotes do DriverStore): exporta antes.
-            Directory.CreateDirectory(DduWorkDir);
+            var work = SecureDir.Ensure("ddu");
             string? exported = null;
             if (afterwards != "none")
             {
@@ -601,7 +617,7 @@ public sealed partial class GpuDriverService
                 }
                 if (localInf != null)
                 {
-                    exported = Path.Combine(DduWorkDir, "pkg");
+                    exported = Path.Combine(work, "pkg");
                     if (Directory.Exists(exported)) Directory.Delete(exported, true);
                     Directory.CreateDirectory(exported);
                     Progress("export", 15, "Guardando uma cópia do driver para reinstalar depois...");
@@ -619,10 +635,10 @@ public sealed partial class GpuDriverService
                 RegSnap.SetDword("HKLM", WuPolicyPath, WuPolicyName, 1);
 
                 // 3) script de pós-boot
-                var script = Path.Combine(DduWorkDir, "zeno-ddu.cmd");
-                var ran = RanMarkerPath;
+                var script = Path.Combine(work, "zeno-ddu.cmd");
+                var ran = Path.Combine(work, "ran.txt");
                 if (File.Exists(ran)) File.Delete(ran);
-                File.WriteAllText(script, DduScript.Build(new DduScript.Options(exe, args, ran, Path.Combine(DduWorkDir, "ddu-run.log"), SystemDir)), new UTF8Encoding(false));
+                File.WriteAllText(script, DduScript.Build(new DduScript.Options(exe, args, ran, Path.Combine(work, "ddu-run.log"), SystemDir)), new UTF8Encoding(false));
 
                 // 5) RunOnce com "*" (roda no Modo Seguro) — gravado antes do BCD para nunca entrar no Modo Seguro sem ele.
                 using (var k = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce", true))
@@ -697,17 +713,83 @@ public sealed partial class GpuDriverService
         return problems;
     }
 
+    /// <summary>GUID que o provedor WMI do BCD aceita como "{current}" (carregador do sistema em execução).</summary>
+    internal const string BcdCurrentGuid = "{fa926493-6f1c-4193-a414-58f0b2456d1e}";
+
     /// <summary>
-    /// Remove o "safeboot" do BCD e confere. true = não há Modo Seguro pendente.
-    /// bcdedit /deletevalue falha quando o valor não existe; nesse caso confere com /enum (nome do elemento não é traduzido).
+    /// Remove o "safeboot" do BCD e CONFERE. true = não há Modo Seguro pendente.
+    /// A conferência usa o provedor WMI do BCD (elemento 0x25000080, independente do idioma); o texto do bcdedit
+    /// só é usado se o WMI não responder — e ali só o nome do elemento, que o bcdedit não traduz.
     /// </summary>
     internal static async Task<bool> ClearSafeBootAsync(CancellationToken ct)
     {
         var bcd = Path.Combine(SystemDir, "bcdedit.exe");
         var del = await Proc.RunAsync(bcd, ["/deletevalue", "{current}", "safeboot"], TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
-        if (del.ExitCode == 0) return true;
-        var en = await Proc.RunAsync(bcd, ["/enum", "{current}"], TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
-        return en.ExitCode == 0 && !SafeBootListed(en.Output);
+        var structured = SafeBootConfiguredViaWmi(BcdCurrentGuid);
+        Proc.Result? en = structured.HasValue ? null : await Proc.RunAsync(bcd, ["/enum", "{current}"], TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+        return SafeBootCleared(del.ExitCode, structured, en?.ExitCode, en?.Output);
+    }
+
+    /// <summary>
+    /// Decisão (testável): a leitura estruturada manda; sem ela, o /enum confere; sem nenhuma conferência,
+    /// nada é dado como limpo — nem quando o /deletevalue disse que deu certo.
+    /// </summary>
+    internal static bool SafeBootCleared(int deleteExit, bool? wmiConfigured, int? enumExit, string? enumOutput)
+    {
+        if (wmiConfigured.HasValue) return !wmiConfigured.Value;
+        if (enumExit == 0 && enumOutput != null && enumOutput.Contains("{current}", StringComparison.OrdinalIgnoreCase)) return !SafeBootListed(enumOutput);
+        _ = deleteExit;
+        return false;
+    }
+
+    /// <summary>
+    /// Lê BcdOSLoaderInteger_SafeBoot (0x25000080) pelo provedor WMI do BCD. null = não deu para ler (sem admin,
+    /// provedor indisponível) — nunca é tratado como "não configurado".
+    /// </summary>
+    internal static bool? SafeBootConfiguredViaWmi(string identifier)
+    {
+        if (!Guid.TryParse(identifier.Trim('{', '}'), out var guid)) return null;
+        try
+        {
+            var scope = new ManagementScope(@"\\.\root\WMI");
+            scope.Connect();
+            using var storeClass = new ManagementClass(scope, new ManagementPath("BcdStore"), null);
+            using var openStore = storeClass.GetMethodParameters("OpenStore");
+            openStore["FilePath"] = "";
+            using var storeResult = storeClass.InvokeMethod("OpenStore", openStore, null);
+            if (storeResult == null || !Convert.ToBoolean(storeResult["ReturnValue"], CultureInfo.InvariantCulture)) return null;
+            using var store = AsManagementObject(storeResult?["Store"], scope);
+            if (store == null) return null;
+            using (var openObject = store.GetMethodParameters("OpenObject"))
+            {
+                openObject["Id"] = "{" + guid.ToString("D") + "}";
+                using var objectResult = store.InvokeMethod("OpenObject", openObject, null);
+                if (objectResult == null || !Convert.ToBoolean(objectResult["ReturnValue"], CultureInfo.InvariantCulture)) return null;
+                using var loader = AsManagementObject(objectResult?["Object"], scope);
+                if (loader == null) return null;
+                using (var getElement = loader.GetMethodParameters("GetElement"))
+                {
+                    getElement["Type"] = 0x25000080;
+                    using var elementResult = loader.InvokeMethod("GetElement", getElement, null);
+                    return elementResult != null && Convert.ToBoolean(elementResult["ReturnValue"], CultureInfo.InvariantCulture)
+                           && elementResult["Element"] != null;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is ManagementException or UnauthorizedAccessException or COMException or InvalidCastException or FormatException)
+        {
+            Log.Warn("Leitura estruturada do BCD indisponível: " + ex.GetType().Name);
+            return null;
+        }
+    }
+
+    private static ManagementObject? AsManagementObject(object? value, ManagementScope scope)
+    {
+        if (value is ManagementObject instance) return instance;
+        if (value is not ManagementBaseObject embedded) return null;
+        var path = embedded["__PATH"] as string ?? embedded["__RELPATH"] as string;
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        return new ManagementObject(scope, new ManagementPath(path), null);
     }
 
     /// <summary>A saída de "bcdedit /enum {current}" tem o elemento safeboot?</summary>
@@ -830,6 +912,12 @@ public sealed partial class GpuDriverService
         bool ran = File.Exists(RanMarkerPath);
         var messages = new List<string>();
         bool ok = ran;
+        string? marker = null;
+        if (ran)
+        {
+            try { marker = await File.ReadAllTextAsync(RanMarkerPath, ct).ConfigureAwait(false); }
+            catch (IOException ex) { Log.Warn("Marcador do DDU: " + ex.Message); }
+        }
         if (!ran)
         {
             // Não chegou a rodar (ex.: ninguém entrou no Windows no Modo Seguro). Garante que não fica preso.
@@ -839,23 +927,30 @@ public sealed partial class GpuDriverService
         }
         else
         {
-            int? rc = null;
-            try
+            int? rc = marker == null ? null : DduScript.ParseRanMarker(marker);
+            if (marker != null && DduScript.IsSafeBootFailedMarker(marker))
             {
-                rc = DduScript.ParseRanMarker(await File.ReadAllTextAsync(RanMarkerPath, ct).ConfigureAwait(false));
+                ok = false;
+                messages.Add("O script não conseguiu tirar o Windows do Modo Seguro, então o DDU NÃO rodou e o driver não foi removido. " + DduScript.ManualExitHelp);
             }
-            catch (IOException ex)
+            else if (marker != null && DduScript.IsStartedMarker(marker))
             {
-                Log.Warn("Marcador do DDU: " + ex.Message);
+                ok = false;
+                messages.Add("O DDU começou, mas não registrou um código de saída. Pode ter travado ou sido interrompido; a remoção pode estar parcial. O próximo boot já é normal. Verifique o driver antes de tentar novamente.");
             }
-            if (rc is null or 0)
+            else if (rc == 0 || (rc == null && string.Equals(marker?.Trim(), "ok", StringComparison.OrdinalIgnoreCase)))
             {
                 messages.Add("Driver de vídeo removido pelo DDU.");
+            }
+            else if (rc is not null)
+            {
+                ok = false;
+                messages.Add($"O DDU terminou com o código {rc}: a remoção pode ter ficado incompleta. Veja o log em {Path.Combine(DduWorkDir, "ddu-run.log")}.");
             }
             else
             {
                 ok = false;
-                messages.Add($"O DDU terminou com o código {rc}: a remoção pode ter ficado incompleta. Veja o log em {Path.Combine(DduWorkDir, "ddu-run.log")}.");
+                messages.Add("O marcador do DDU está ilegível; o resultado da remoção é desconhecido. Não repita antes de verificar o driver.");
             }
             // Confere que não sobrou Modo Seguro no BCD (o script remove; aqui só confirma).
             try
@@ -869,7 +964,11 @@ public sealed partial class GpuDriverService
             }
             try
             {
-                if (p.ExportedDir != null && Directory.Exists(p.ExportedDir))
+                if (marker != null && DduScript.IsSafeBootFailedMarker(marker))
+                {
+                    // O DDU não rodou: o driver atual continua instalado; não há o que reinstalar.
+                }
+                else if (p.ExportedDir != null && Directory.Exists(p.ExportedDir))
                 {
                     var r = await Proc.RunAsync(Proc.SystemExe("pnputil.exe"), ["/add-driver", Path.Combine(p.ExportedDir, "*.inf"), "/subdirs", "/install"],
                         TimeSpan.FromMinutes(15), ct).ConfigureAwait(false);
