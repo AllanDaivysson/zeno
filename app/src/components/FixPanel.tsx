@@ -58,13 +58,16 @@ function ApprovalBox({ run, step }: { run: FixRun; step: FixStep }) {
   const answer = async (approved: boolean): Promise<void> => {
     setBusy(approved ? 'yes' : 'no');
     try {
-      await client.request('fix.approve', {
-        runId: run.runId,
-        actionId: step.actionId,
-        approved,
-        ...(noRecovery && approved ? { withoutRestorePoint: true } : {}),
-        ...(reusedRestorePoint && approved ? { acceptRecentRestorePoint: true } : {}),
-      });
+      // Recusar não altera nada (sem UAC); aprovar abre o auxiliar de administrador, que confirma de novo.
+      if (!approved) await client.request('fix.reject', { runId: run.runId, actionId: step.actionId });
+      else
+        await client.request('fix.approve', {
+          runId: run.runId,
+          actionId: step.actionId,
+          approved: true,
+          ...(noRecovery ? { withoutRestorePoint: true } : {}),
+          ...(reusedRestorePoint ? { acceptRecentRestorePoint: true } : {}),
+        });
     } catch (e) {
       toast(errorMessage(e), true);
     } finally {

@@ -9,7 +9,8 @@ export const CONSENT_METHODS: ReadonlySet<string> = new Set([
   'health.memtest.schedule',
   'gamemode.apply',
   'net.dns.set',
-  'actions.undo'
+  'actions.undo',
+  'app.installMonitor'
 ]);
 
 export const RECOVERY_METHODS: ReadonlySet<string> = new Set(['drivers.install', 'gpu.installVersion', 'gpu.ddu.run']);

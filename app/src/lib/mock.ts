@@ -482,6 +482,7 @@ export function createMockHost(): Host {
       return settings;
     },
     'app.ping': () => ({ version: '0.1.0-mock' }),
+    'app.installMonitor': () => ({ ok: true, message: 'Mock: monitor do Zeno configurado.' }),
     // ---- v2 ---------------------------------------------------------------------------------
     'gpu.versions': async () => {
       await sleep(1200);
@@ -556,6 +557,8 @@ export function createMockHost(): Host {
       void finishRun(run);
       return { ok: true };
     },
+    'fix.reject': (p: Methods['fix.reject']['params']) => (handlers['fix.approve'] as (x: Methods['fix.approve']['params']) => unknown)({ ...p, approved: false }),
+    'fix.resume': () => ({ ok: true }),
     'fix.cancel': (p: Methods['fix.cancel']['params']) => {
       const run = runs.get(p.runId);
       if (run) {

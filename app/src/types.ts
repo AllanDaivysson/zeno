@@ -516,6 +516,7 @@ export interface Methods {
   'settings.get': { params: undefined; result: Settings };
   'settings.set': { params: Partial<Settings> & { aiKey?: string }; result: Settings };
   'app.ping': { params: undefined; result: { version: string } };
+  'app.installMonitor': { params: Consent; result: { ok: boolean; message: string } };
   // v2
   'gpu.versions': { params: undefined; result: GpuVersions };
   'gpu.installVersion': { params: { id: string; createRestorePoint: boolean } & Consent & RecoveryOptOut; result: GpuInstallResult };
@@ -528,6 +529,8 @@ export interface Methods {
   'fix.approve': { params: { runId: string; actionId: string; approved: boolean; withoutRestorePoint?: boolean }; result: unknown };
   'fix.manualDone': { params: { runId: string; actionId: string; result: ManualResult; note?: string }; result: unknown };
   'fix.cancel': { params: { runId: string }; result: unknown };
+  'fix.reject': { params: { runId: string; actionId: string }; result: unknown };
+  'fix.resume': { params: { runId: string }; result: unknown };
   'fix.get': { params: { runId: string }; result: FixRun };
   /** SPEC: `FixRun[]`; também aceita `{ runs: FixRun[] }` (ver `listOf`). */
   'fix.list': { params: { crashId?: string }; result: FixRun[] | { runs: FixRun[] } };
@@ -588,6 +591,11 @@ export interface SvcStatus {
   message: string | null;
   /** Cresce a cada mudança de estado; estados com seq menor que o último visto são antigos. */
   seq?: number;
+  /**
+   * full: interface elevada (legado); monitor: monitor elevado pelo pipe; limited: sem o monitor
+   * (sensores que exigem administrador ficam indisponíveis até concluir a configuração).
+   */
+  mode?: 'full' | 'monitor' | 'limited';
 }
 
 /** Configuração do overlay mantida pelo shell Rust. */

@@ -1,4 +1,4 @@
-import { Moon, Sun } from 'lucide-react';
+import { Moon, ShieldAlert, Sun } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Badge } from './components/ui';
 import { errorMessage } from './lib/client';
@@ -43,6 +43,36 @@ function ServiceBadge() {
     <span title={status.message ?? undefined}>
       <Badge level="warning">{status.attempt === 0 ? 'Iniciando serviço…' : 'Reiniciando serviço…'}</Badge>
     </span>
+  );
+}
+
+/** Sem o monitor elevado, sensores de administrador ficam indisponíveis; a configuração pede UAC uma vez. */
+function SetupBanner() {
+  const { status, client, toast } = useApp();
+  const [busy, setBusy] = useState(false);
+  if (status.mode !== 'limited' || status.state !== 'running') return null;
+  const finish = async (): Promise<void> => {
+    setBusy(true);
+    try {
+      const r = await client.request('app.installMonitor', { confirmed: true });
+      toast(r.message);
+    } catch (e) {
+      toast(errorMessage(e), true);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="callout warn" role="status">
+      <ShieldAlert size={18} />
+      <div className="grow">
+        <b>Configuração incompleta.</b> Sem o monitor do Zeno, temperaturas e alguns sensores ficam indisponíveis. Concluir
+        pede a permissão de administrador uma vez; depois o monitor inicia sozinho ao entrar no Windows.
+      </div>
+      <button className="btn" onClick={() => void finish()} disabled={busy}>
+        {busy ? 'Aguardando confirmação…' : 'Concluir configuração'}
+      </button>
+    </div>
   );
 }
 
@@ -116,6 +146,7 @@ export function App() {
         </div>
       </header>
       <main ref={mainRef}>
+        <SetupBanner />
         {tab === 'painel' && <Dashboard />}
         {tab === 'jogos' && <Games />}
         {tab === 'rotas' && <RoutesView />}

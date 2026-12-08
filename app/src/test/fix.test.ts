@@ -65,3 +65,21 @@ describe('checkConsent (espelho do contrato do serviço)', () => {
     expect(() => checkConsent('drivers.scan', undefined)).not.toThrow();
   });
 });
+
+describe('contrato do serviço espelhado na interface', () => {
+  it('lista de consentimento do TS é igual à do serviço', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { CONSENT_METHODS } = await import('../lib/consent');
+    const cs = readFileSync(new URL('../../../service/Zeno.Service/Protocol/Consent.cs', import.meta.url), 'utf8');
+    const block = cs.slice(cs.indexOf('Methods ='), cs.indexOf('RecoveryMethods'));
+    const service = [...block.matchAll(/\["([a-zA-Z.]+)"\]/g)].map((m) => m[1]).sort();
+    expect([...CONSENT_METHODS].sort()).toEqual(service);
+  });
+
+  it('recusar uma ação da correção não passa pelo auxiliar de administrador', async () => {
+    const { readFileSync } = await import('node:fs');
+    const panel = readFileSync(new URL('../components/FixPanel.tsx', import.meta.url), 'utf8');
+    expect(panel).toContain("client.request('fix.reject'");
+    expect(panel).not.toMatch(/approved,\n/);
+  });
+});
