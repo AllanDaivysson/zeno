@@ -331,7 +331,10 @@ public sealed class FixTools
                 // "int ip reset" apaga IP/DNS fixos. Guarda a configuração antes (no histórico e no resultado) para a pessoa refazer.
                 var staticCfg = NetConfigSnapshot.CaptureStatic();
                 var staticNote = NetConfigSnapshot.Describe(staticCfg);
-                return await _actions.RunAsync("ai", "fix.reset_network_stack", "IA: redefinir a pilha de rede", new { staticConfig = staticCfg }, null, async () =>
+                // Para a IA: só o fato (sem IPs/DNS). Os endereços ficam apenas no Histórico de ações local.
+                string ForAi(string r) => r + "\nReinicie o PC para concluir."
+                    + (staticCfg.Count > 0 ? $"\nHavia IP fixo em {staticCfg.Count} adaptador(es); o reset volta para DHCP. Os endereços anteriores ficaram só no Histórico de ações do Zeno (não foram enviados)." : "");
+                return ForAi(await _actions.RunAsync("ai", "fix.reset_network_stack", "IA: redefinir a pilha de rede", new { staticConfig = staticCfg }, null, async () =>
                 {
                     if (staticNote.Length > 0) Log.Info("Reset de rede: havia configuração fixa (guardada no histórico da ação).");
                     var a = await Proc.RunAsync(netsh, ["winsock", "reset"], TimeSpan.FromMinutes(2), ct, Oem).ConfigureAwait(false);
@@ -343,7 +346,7 @@ public sealed class FixTools
                     try { second = RepairResult("Redefinição TCP/IP", b); }
                     catch (ServiceException ex) { throw new ServiceException(ex.Code, "Winsock foi redefinido, mas o reset TCP/IP não foi confirmado. A rede pode estar parcialmente alterada; reinicie e verifique a conectividade antes de repetir. " + ex.Message, ex); }
                     return first + "\n" + second;
-                }, x => x + "\nReinicie o PC para concluir." + (staticNote.Length > 0 ? "\n" + staticNote : "")).ConfigureAwait(false);
+                }, x => x + "\nReinicie o PC para concluir." + (staticNote.Length > 0 ? "\n" + staticNote : "")).ConfigureAwait(false));
             }
 
             case "restart_computer":

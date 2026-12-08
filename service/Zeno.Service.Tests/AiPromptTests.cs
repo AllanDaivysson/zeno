@@ -37,4 +37,19 @@ public class AiPromptTests
         Assert.DoesNotContain($@"\Users\{Environment.UserName}\", prompt);
         Assert.Contains(@"C:\Users\<usuário>\Games\game.exe", prompt);
     }
+
+    [Fact]
+    public void Prompt_nao_pede_comandos_de_terminal_nem_envia_o_nome_do_computador()
+    {
+        var crash = new CrashEvent
+        {
+            Id = "app-2", Time = "2026-12-06T10:00:00.000Z", Kind = "app_crash", Title = "x", Severity = "warning",
+            Source = "EventLog", Summary = "s", Causes = new[] { "c" }, Solutions = new[] { "x" },
+            Raw = $"Falha em {Environment.MachineName}",
+        };
+        var prompt = AiExplainer.BuildPrompt(crash, null, null, null);
+        Assert.DoesNotContain("comando exato", prompt);
+        Assert.Contains("Evite comandos de terminal", prompt);
+        if (Environment.MachineName.Length >= 3) Assert.DoesNotContain(Environment.MachineName, prompt, StringComparison.OrdinalIgnoreCase);
+    }
 }

@@ -54,7 +54,7 @@ public sealed partial class AiExplainer
         sb.AppendLine("Responda em Markdown com estas seções:");
         sb.AppendLine("1. **O que aconteceu** — explicação curta e clara.");
         sb.AppendLine("2. **Causa mais provável neste PC** — considerando o hardware e as temperaturas informadas; diga o grau de certeza.");
-        sb.AppendLine("3. **Como resolver** — passos numerados, do mais simples/seguro ao mais avançado, com onde clicar ou o comando exato.");
+        sb.AppendLine("3. **Como resolver** — passos numerados, do mais simples/seguro ao mais avançado, com onde clicar na interface do Windows. Evite comandos de terminal; se um for indispensável, diga o que ele faz, que exige administrador e o risco, e nunca sugira baixar ferramentas fora do site oficial do fabricante.");
         sb.AppendLine("4. **Quando procurar assistência técnica** — sinais de defeito físico.");
         sb.AppendLine("Não invente dados que não estejam abaixo. Se faltar informação para concluir, diga o que verificar.");
         sb.AppendLine();
