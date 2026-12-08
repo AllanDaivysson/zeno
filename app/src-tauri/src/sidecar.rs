@@ -123,6 +123,8 @@ impl Sidecar {
     }
 
     fn write_log(&self, text: &str) {
+        let profile = std::env::var("USERPROFILE").ok();
+        let text = redact_user_profile(text, profile.as_deref());
         let mut guard = lock(&self.log);
         if guard.is_none() {
             *guard = open_log_file();
@@ -145,6 +147,7 @@ fn open_log_file() -> Option<File> {
     let dir = PathBuf::from(base).join("Zeno").join("logs");
     fs::create_dir_all(&dir).ok()?;
     let path = dir.join("service-stderr.log");
+    sanitize_legacy_log(&path);
     let too_big = fs::metadata(&path).map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(false);
     OpenOptions::new()
         .create(true)
@@ -153,6 +156,33 @@ fn open_log_file() -> Option<File> {
         .truncate(too_big)
         .open(path)
         .ok()
+}
+
+fn redact_user_profile(text: &str, profile: Option<&str>) -> String {
+    match profile.filter(|p| p.len() >= 4) {
+        Some(profile) => text.replace(profile, "%USERPROFILE%"),
+        None => text.to_string(),
+    }
+}
+
+/// Rewrites the legacy sidecar log before opening it for append. On failure, leaves the original intact.
+fn sanitize_legacy_log(path: &std::path::Path) {
+    let profile = match std::env::var("USERPROFILE") {
+        Ok(profile) if profile.len() >= 4 => profile,
+        _ => return,
+    };
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(_) => return,
+    };
+    let redacted = redact_user_profile(&content, Some(&profile));
+    if redacted == content {
+        return;
+    }
+    let temp = path.with_extension("log.redacting.tmp");
+    if fs::write(&temp, redacted).is_ok() && fs::rename(&temp, path).is_err() {
+        let _ = fs::remove_file(&temp);
+    }
 }
 
 /// Atraso antes da tentativa `attempt` (1-based): 1s, 2s, 4s, 8s, 16s, 30s, 30s...
@@ -479,6 +509,14 @@ mod tests {
         assert_eq!(lb.push(b"1}\r\n{\"b\":2}\n\n{\"c\""), vec!["{\"a\":1}", "{\"b\":2}"]);
         assert_eq!(lb.flush(), Some("{\"c\"".to_string()));
         assert_eq!(lb.flush(), None);
+    }
+
+    #[test]
+    fn mascara_caminho_do_perfil_nos_logs_atuais_e_legados() {
+        assert_eq!(
+            redact_user_profile("falha em C:\\Users\\Fulano\\Zeno", Some("C:\\Users\\Fulano")),
+            "falha em %USERPROFILE%\\Zeno"
+        );
     }
 
     #[test]
