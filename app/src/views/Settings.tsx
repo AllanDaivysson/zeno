@@ -190,11 +190,27 @@ function AiKey({ s }: { s: Settings }) {
           </Btn>
         ) : null}
       </form>
+      {s.aiAutoSafeActionsRevokedNotice ? (
+        <div className="callout warn mt" role="status">
+          <Info size={18} />
+          <div className="grow">
+            <b>A execução automática da IA foi desligada nesta atualização.</b>
+            <div>
+              Uma versão anterior do Zeno deixava a IA executar algumas ações sem perguntar. Por segurança, essa permissão não foi mantida. Se quiser, ligue de novo abaixo; agora ela só vale para verificar o disco (sem reparar) e trocar o plano de energia.
+            </div>
+            <div className="row" style={{ marginTop: 8 }}>
+              <Btn disabled={busy} onClick={() => void save({ aiAutoSafeActionsRevokedNotice: false }, 'Aviso dispensado. A IA vai pedir aprovação para toda ação.')}>
+                Manter desligada
+              </Btn>
+            </div>
+          </div>
+        </div>
+      ) : null}
       <div className="setting mt" style={{ borderTop: '1px dashed var(--divider)', paddingTop: 12 }}>
         <div className="setting-text">
           <div className="setting-title">Permitir que a IA execute ações seguras sozinha</div>
           <div className="help">
-            Vale para “Corrigir com IA” em Crashes: só verificar o disco (sem reparar) e trocar o plano de energia, que dá para desfazer, rodam sem perguntar. Vem desligado. Ações moderadas e críticas sempre pedem a sua aprovação.
+            Vale para “Corrigir com IA” em Crashes: só verificar o disco (sem reparar) e trocar o plano de energia, que dá para desfazer, rodam sem perguntar. Vem desligado. Configurações antigas não concedem essa permissão automaticamente. Ações moderadas e críticas sempre pedem a sua aprovação.
           </div>
         </div>
         <Switch label="Permitir que a IA execute ações seguras sozinha" checked={s.aiAutoSafeActions ?? false} disabled={busy} onChange={(aiAutoSafeActions) => void save({ aiAutoSafeActions }, aiAutoSafeActions ? 'A IA pode executar ações seguras sozinha.' : 'A IA vai pedir aprovação para toda ação.')} />

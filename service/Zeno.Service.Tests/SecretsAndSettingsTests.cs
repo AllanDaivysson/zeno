@@ -70,6 +70,22 @@ public class SecretsAndSettingsTests : IDisposable
         Assert.DoesNotContain("AbCdEfGhIj", text);
     }
 
+    [Fact]
+    public void Logs_legados_sao_anonymizados_sem_apagar_evidencias()
+    {
+        var logs = Path.Combine(_dir, "logs");
+        Directory.CreateDirectory(logs);
+        var path = Path.Combine(logs, "service-20260101.log");
+        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        File.WriteAllText(path, $"erro preservado em {profile}\\AppData\\Local\\Zeno\\dump.dmp{Environment.NewLine}");
+        Log.Init(logs, stderr: false);
+        var text = File.ReadAllText(path);
+        Assert.Contains("erro preservado", text);
+        Assert.Contains("%USERPROFILE%", text);
+        Assert.DoesNotContain(profile, text, StringComparison.OrdinalIgnoreCase);
+        Assert.True(File.Exists(path));
+    }
+
     // ------------------------------------------------------------------ configurações e chave
 
     private static JsonElement J(string json) => JsonDocument.Parse(json).RootElement.Clone();
@@ -86,6 +102,19 @@ public class SecretsAndSettingsTests : IDisposable
     {
         File.WriteAllText(Path.Combine(_dir, "settings.json"), """{"theme":"dark"}""");
         Assert.False(new SettingsStore(_dir).Get().AiAutoSafeActions);
+    }
+
+    [Fact]
+    public void Migracao_revoga_execucao_automatica_antiga_e_persiste_a_revogacao()
+    {
+        var path = Path.Combine(_dir, "settings.json");
+        File.WriteAllText(path, """{"theme":"dark","aiAutoSafeActions":true}""");
+        var store = new SettingsStore(_dir);
+        Assert.False(store.Get().AiAutoSafeActions);
+        Assert.True(store.Get().AiAutoSafeActionsConsentRecorded);
+        var saved = JsonDocument.Parse(File.ReadAllText(path)).RootElement;
+        Assert.False(saved.GetProperty("aiAutoSafeActions").GetBoolean());
+        Assert.True(saved.GetProperty("aiAutoSafeActionsConsentRecorded").GetBoolean());
     }
 
     [Fact]

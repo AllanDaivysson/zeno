@@ -50,6 +50,15 @@ public sealed class Settings
     /// </summary>
     public bool AiAutoSafeActions { get; set; }
 
+    /// <summary>Registra consentimento explícito dado nesta versão para a execução automática segura.</summary>
+    public bool AiAutoSafeActionsConsentRecorded { get; set; }
+
+    /// <summary>
+    /// A atualização desligou uma permissão de execução automática concedida por versão anterior. O app mostra
+    /// um aviso até a pessoa decidir de novo (ligar/desligar) ou dispensar.
+    /// </summary>
+    public bool AiAutoSafeActionsRevokedNotice { get; set; }
+
     /// <summary>Somente leitura para o app: indica se há chave da API salva. A chave nunca sai do serviço.</summary>
     public bool AiKeySet { get; set; }
 
@@ -79,7 +88,8 @@ public sealed class SettingsStore
     {
         _settingsPath = Path.Combine(dataDir, "settings.json");
         _keyPath = Path.Combine(dataDir, "aikey.bin");
-        _current = Load();
+        _current = Load(out var migrated);
+        if (migrated) Save(_current);
     }
 
     public Settings Get()
@@ -92,15 +102,32 @@ public sealed class SettingsStore
         }
     }
 
-    private Settings Load()
+    private Settings Load(out bool migrated)
     {
+        migrated = false;
         try
         {
             if (File.Exists(_settingsPath))
             {
-                var s = JsonSerializer.Deserialize<Settings>(File.ReadAllText(_settingsPath), Json.Options);
+                var json = File.ReadAllText(_settingsPath);
+                using var doc = JsonDocument.Parse(json);
+                var hasConsentMarker = doc.RootElement.ValueKind == JsonValueKind.Object
+                    && doc.RootElement.TryGetProperty("aiAutoSafeActionsConsentRecorded", out _);
+                var s = JsonSerializer.Deserialize<Settings>(json, Json.Options);
                 if (s != null)
                 {
+                    if (!hasConsentMarker)
+                    {
+                        // Versões anteriores podiam manter a permissão ligada sem consentimento registrado.
+                        if (s.AiAutoSafeActions)
+                        {
+                            s.AiAutoSafeActionsRevokedNotice = true;
+                            Log.Warn("Migração: a execução automática da IA estava ligada por uma versão anterior e foi DESLIGADA; a pessoa precisa decidir de novo em Ajustes.");
+                        }
+                        s.AiAutoSafeActions = false;
+                        s.AiAutoSafeActionsConsentRecorded = true;
+                        migrated = true;
+                    }
                     Sanitize(s);
                     return s;
                 }
@@ -152,9 +179,15 @@ public sealed class SettingsStore
                 if (TryNum(a, "cpuTempLimit", out var c)) s.Alerts.CpuTempLimit = RequireRange(c, 40, 115, "Limite de temperatura da CPU");
                 if (TryNum(a, "gpuTempLimit", out var g)) s.Alerts.GpuTempLimit = RequireRange(g, 40, 115, "Limite de temperatura da GPU");
             }
+            if (TryBool(patch, "aiAutoSafeActionsRevokedNotice", out var notice) && !notice) s.AiAutoSafeActionsRevokedNotice = false;
             if (TryBool(patch, "historyEnabled", out var h)) s.HistoryEnabled = h;
             if (TryBool(patch, "autostart", out var au)) s.Autostart = au;
-            if (TryBool(patch, "aiAutoSafeActions", out var aas)) s.AiAutoSafeActions = aas;
+            if (TryBool(patch, "aiAutoSafeActions", out var aas))
+            {
+                s.AiAutoSafeActions = aas;
+                s.AiAutoSafeActionsConsentRecorded = true;
+                s.AiAutoSafeActionsRevokedNotice = false;
+            }
             if (patch.TryGetProperty("theme", out var th))
             {
                 var t = th.ValueKind == JsonValueKind.String ? th.GetString() : null;
