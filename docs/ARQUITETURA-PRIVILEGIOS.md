@@ -1,40 +1,102 @@
-# Privilégios: situação atual e proposta
+# Privilégios: arquitetura híbrida
 
-## Situação atual
+## Resumo
 
-- `app/src-tauri/windows-app-manifest.xml` usa `requireAdministrator` em release (`build.rs`). O app inteiro
-  (Rust, WebView2 com a interface React e o serviço .NET, que herda o token) roda **elevado**.
-- Motivos registrados no `build.rs`: sensores de baixo nível (LibreHardwareMonitor/driver), Windows Update Agent,
-  PresentMon (ETW). Além disso: BCD, RunOnce em HKLM, pnputil, ponto de restauração, netsh, política do WU.
-- A inicialização automática usa uma tarefa agendada com `RunLevel=HighestAvailable` (`autostart.rs`), sem UAC no logon.
-
-**Risco:** a interface é uma página web. Qualquer falha que permita executar script nela (dependência
-comprometida, HTML injetado) teria acesso de administrador por meio de `svc_send`. Mitigações atuais: CSP
-`script-src 'self'` sem conteúdo remoto, só comandos Tauri próprios nas capabilities, contrato de consentimento
-no protocolo (`Protocol/Consent.cs`) e validação de parâmetros no serviço. O contrato **não** protege contra
-código rodando dentro da própria interface, porque esse código consegue mandar `confirmed: true`.
-
-## Opções
-
-| Opção | Como funciona | Prós | Contras |
+| Processo | Privilégio | Como inicia | O que pode fazer |
 |---|---|---|---|
-| A. Manter como está | Tudo elevado | Nenhuma migração | WebView elevado; UAC toda vez que abre manualmente |
-| **B. Interface sem elevação + serviço elevado por tarefa agendada (recomendada)** | Manifest `asInvoker`. O serviço roda por uma tarefa agendada `HighestAvailable` criada no instalador, e a interface conversa por named pipe com ACL só para o usuário interativo | Interface sem admin; UAC só na instalação; reaproveita o padrão do autostart | Migração média: troca stdio por pipe, autenticação do cliente, ciclo de vida do serviço |
-| C. Serviço do Windows (SCM) como LocalSystem | Serviço instalado; interface sem elevação via pipe | Modelo clássico; sobrevive a logoff | Roda como SYSTEM (mais poder que admin); exige trocar caminhos por usuário (`%LOCALAPPDATA%`, DPAPI de usuário, HKCU) |
-| D. Elevação sob demanda | Interface e serviço sem admin; operações privilegiadas abrem um processo auxiliar elevado (UAC) por ação | Menor privilégio contínuo; UAC mostra cada operação | Sensores e PresentMon, que rodam o tempo todo, precisam de admin: ou perdem dados, ou precisam de B ou C para isso |
+| Interface (`zeno.exe`, WebView2 + Rust) | **Sem administrador** (manifesto `asInvoker`) | Pela pessoa, ou por `HKCU\...\Run` com `--minimized` | Mostrar dados; pedir operações |
+| Monitor (`zeno-service.exe --mode monitor --pipe`) | Administrador, sem UAC | Tarefa agendada `\Zeno\Monitor-<SID>` (`HighestAvailable`, no logon do usuário e sob demanda) | **Só leitura**: sensores, FPS (PresentMon/ETW), varreduras, diagnósticos, histórico, configurações do app, IA sem executar ações |
+| Auxiliar (`zeno-service.exe --mode op`) | Administrador, **com UAC a cada operação** | Pela interface, via `ShellExecuteExW("runas")` | **Uma** operação que altera o Windows, depois de uma confirmação nativa |
 
-## Plano recomendado (B), em etapas revisáveis
+A lista de operações que alteram o Windows fica em `service/Zeno.Service/Protocol/MethodPolicy.cs`
+(`MethodPolicy.Privileged`) e é espelhada em `app/src-tauri/src/privilege.rs` (`PRIVILEGED_METHODS`);
+`PrivilegeTests.Lista_privilegiada_do_Rust_bate_com_a_do_servico` falha se as duas divergirem.
 
-1. **Pipe autenticado:** o serviço abre `\\.\pipe\zeno-<SID>` com ACL só para o SID do usuário e verifica o
-   processo cliente (`GetNamedPipeClientProcessId`, caminho e assinatura do `zeno.exe`). Manter o stdio
-   em paralelo durante a transição.
-2. **Tarefa do serviço:** o instalador (hook NSIS) cria `\Zeno\Service` com `HighestAvailable`, disparada pelo
-   logon e sob demanda pelo app (`schtasks /run`). O app passa a iniciar o serviço por ela, e não como filho.
-3. **Manifest da interface:** `asInvoker`. Funções que dependem de admin mostram estado claro se a tarefa não
-   existir (instalação antiga), em vez de falhar em silêncio.
-4. **Migração:** na primeira execução sem a tarefa, o app oferece "Concluir a instalação" (um UAC) para criá-la;
-   dados em `%LOCALAPPDATA%\Zeno` continuam iguais, porque o serviço segue rodando como o mesmo usuário.
-5. **Desinstalação:** o hook remove a tarefa e, se houver DDU pendente, desfaz RunOnce, BCD e política do WU.
+## Por que não "interface comum + serviço elevado por pipe" (opção B anterior)
 
-Impacto para quem usa: nenhuma função removida; um UAC a menos no dia a dia; um UAC na migração.
-Nada disso foi implementado: exige testes em VM (instalação limpa, atualização, desinstalação).
+A proposta anterior colocava todo o serviço elevado atrás de um pipe com ACL do usuário. Qualquer programa
+rodando na mesma conta, sem admin, consegue abrir esse pipe (ou injetar código no `zeno.exe`, que roda com o
+mesmo token) e mandar `drivers.install`, `gpu.ddu.run` ou `actions.undo` com `confirmed: true`. Isso
+transformaria o Zeno numa forma de virar administrador sem UAC. Por isso o pipe contínuo só serve leitura.
+
+## Fluxos
+
+**Leitura.** A interface (`sidecar.rs`) abre `\\.\pipe\Zeno.Monitor.<SID>`. Se ele não existir, roda
+`schtasks /Run /TN \Zeno\Monitor-<SID>` e espera até 15 s. Antes de usar, confere que o servidor do pipe
+(`GetNamedPipeServerProcessId`) é o `zeno-service.exe` da pasta do app. O monitor, por sua vez, só aceita como
+cliente o `zeno.exe` da pasta dele (`PipeHost.IsTrustedUi`), cria o pipe com `FirstPipeInstance` e DACL só
+para o usuário, SYSTEM e Administradores.
+
+**Operação.** `svc_send` vê que o método é privilegiado e chama `privilege::run_operation`:
+
+1. A linha JSON vai em base64url na linha de comando: `--mode op --request <b64> --out-pipe Zeno.Op.<128 bits
+   aleatórios> --client-pid <pid da interface>`. A linha de comando de um processo elevado não pode ser alterada
+   depois que ele inicia.
+2. UAC. Se a pessoa negar, a interface recebe `consent_denied` e nada acontece.
+3. O auxiliar confere que é administrador, valida a requisição (`OperationMode.ParseArgs`: só métodos
+   privilegiados, tamanho máximo), cria o pipe de saída e só segue se quem conectar for o PID informado.
+   A interface confere que o servidor do pipe é o processo que ela abriu.
+4. **Confirmação nativa** (`OperationPrompt`): uma `MessageBox` do processo elevado, com "Não" como padrão,
+   descreve a operação a partir dos parâmetros que serão executados (e, para `fix.approve`, do título e risco
+   gravados no histórico, não de texto enviado pela interface). Processos comuns não conseguem clicar nela (UIPI).
+   **Essa janela é a barreira de segurança**: o UAC sozinho mostraria só "zeno-service.exe".
+5. O auxiliar executa a operação pelo mesmo `Router` (contrato de consentimento e validações continuam valendo),
+   repassa eventos de progresso e a resposta com o id original, e encerra.
+
+**Correção com IA.** O monitor conduz a conversa com a IA, mas nunca executa uma ferramenta que altere o
+sistema, nem em modo automático: a ação fica aguardando aprovação. Aprovar abre o auxiliar, que executa
+**só aquela ação** (com o ponto de restauração antes, se exigido) e não chama a IA; em seguida a interface
+manda `fix.resume` ao monitor. Recusar usa `fix.reject`, sem UAC. Por isso a opção "ações seguras sem pedir"
+passa, na prática, a pedir confirmação para tudo que altera o Windows.
+
+**Sem o monitor** (instalação antiga, tarefa apagada, pasta fora de Arquivos de Programas): a interface sobe um
+filho sem elevação em `--mode monitor` por stdio. Temperaturas e outros sensores que exigem administrador
+ficam indisponíveis e a interface mostra "Configuração incompleta" com o botão **Concluir configuração**
+(`app.installMonitor`, pelo auxiliar).
+
+**Interface aberta como administrador** (pessoa usou "Executar como administrador", ou a tarefa antiga
+`Zeno` ainda existe): modo `full`, igual às versões anteriores (filho stdio com todos os métodos).
+
+## Instalação, atualização e desinstalação (`app/src-tauri/windows/hooks.nsh`)
+
+- Antes de instalar/atualizar: encerra `zeno-service.exe` (o monitor mantém o arquivo aberto).
+- Depois de instalar: `zeno-service.exe --install-task` cria `\Zeno\Monitor-<SID>` para quem instalou
+  (SDDL: usuário só lê e executa; só SYSTEM e Administradores alteram) e migra a tarefa antiga `Zeno`
+  (interface elevada no logon) para `HKCU\...\Run`.
+- Antes de desinstalar: `--uninstall-task` remove todas as tarefas `\Zeno\Monitor-*` e cancela uma limpeza
+  DDU agendada que ainda não rodou (Modo Seguro, RunOnce, política do Windows Update); apaga o `Run`.
+- A tarefa só é criada se o serviço estiver em Arquivos de Programas (`MonitorTask.IsProtectedInstallDir`):
+  uma pasta gravável por usuário comum não pode iniciar nada como administrador.
+
+## Riscos que continuam
+
+- **Estado gravável pelo usuário lido por código elevado.** `%LOCALAPPDATA%\Zeno` (banco, `settings.json`,
+  `undo/*.json`) é da conta do usuário; um programa malicioso da conta pode alterá-lo. O auxiliar usa esse
+  estado em `actions.undo` (estado anterior gravado) e `fix.approve` (ferramenta e parâmetros da ação). A
+  confirmação nativa mostra o que será feito, mas parâmetros detalhados (por exemplo, valores de registro de
+  um desfazer) não aparecem todos. Mitigação futura: mover o estado de desfazer e das ações aprovadas para
+  `%ProgramData%\Zeno\secure` (já usado pelo DDU).
+- **Interface comprometida pode pedir operações.** Ela continua conseguindo abrir o auxiliar; a proteção é o
+  UAC mais a confirmação nativa, que a pessoa precisa ler.
+- **Conta padrão com credenciais de administrador** (UAC pedindo usuário e senha de outra conta): o auxiliar e o
+  instalador rodariam como **outra** conta, com outro `%LOCALAPPDATA%`, outra DPAPI e outro SID. Não é
+  suportado hoje; a suposição é uma conta administradora com UAC de aprovação.
+- **Monitor fica rodando** depois de fechar a interface (como o serviço antigo na bandeja). Ele não aceita
+  operações, mas lê sensores e grava histórico.
+- **Duas instâncias da correção com IA** (monitor e auxiliar) compartilham o estado pelo banco; o bloqueio por
+  execução é por processo. O fluxo evita sobreposição (o monitor só retoma depois do auxiliar terminar), mas
+  não há trava entre processos.
+
+## O que foi testado e o que falta
+
+Automatizado, sem UAC nem tarefa real (`PrivilegeTests`, `privilege.rs`, `fix.test.ts`): monitor recusa
+todo método privilegiado; auxiliar recusa os demais, requisições malformadas, PID e nome de pipe inválidos;
+XML e SDDL da tarefa; filtro da desinstalação; regra de cliente confiável; texto da confirmação; listas
+espelhadas iguais; codificação base64url e argumentos do auxiliar. Fumaça real com o executável: monitor por
+stdio respondeu `privileged_required` a `net.dns.set` e `system.restart`; auxiliar sem elevação saiu com
+código 3 sem executar.
+
+**Exige VM com Windows (não executado):** instalação limpa e atualização a partir da versão elevada (tarefa
+antiga migrada, monitor criado e conectado), UAC negado e aceito, "Não" na confirmação nativa, cada operação
+privilegiada de ponta a ponta, correção com IA aprovando pelo auxiliar e retomando no monitor, "Concluir
+configuração", desinstalação com DDU agendado, e uma conta padrão.

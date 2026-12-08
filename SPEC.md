@@ -12,9 +12,10 @@ zeno/
   SPEC.md
 ```
 
-- O app Tauri roda **como administrador** (manifest `requireAdministrator` embutido no exe Windows),
-  e inicia o sidecar `zeno-service.exe` (publicado self-contained, single-file, win-x64) como processo filho
-  usando `tauri-plugin-shell` sidecar (`externalBin`). O filho herda o token de admin.
+- O app Tauri roda **sem administrador** (manifest `asInvoker`). O `zeno-service.exe` (self-contained,
+  single-file, win-x64, `externalBin`) roda em três modos: monitor elevado só leitura (tarefa agendada, named
+  pipe), auxiliar elevado de uma operação (UAC + confirmação nativa) e, com a interface elevada (legado),
+  filho stdio com todos os métodos. Detalhes em `docs/ARQUITETURA-PRIVILEGIOS.md`.
 - Comunicação: **JSON Lines sobre stdin/stdout** (uma mensagem JSON por linha, UTF-8). stderr = log.
 - O shell Rust repassa mensagens para o frontend via evento Tauri `svc://message` e expõe o comando
   `svc_send(json: String)` para o frontend escrever no stdin. Se o sidecar morrer, o Rust o reinicia

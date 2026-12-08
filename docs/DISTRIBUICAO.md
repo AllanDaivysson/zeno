@@ -48,6 +48,9 @@ Não rode na máquina de desenvolvimento: alteram boot, drivers, rede ou reinici
 | Reset de rede com IP fixo | Configurar IP fixo e pedir o reset pela correção com IA | Aviso de IP fixo; endereços no Histórico de ações |
 | Teste de memória | Agendar e cancelar | `bootsequence` removido |
 | Queda no meio | Matar o `zeno-service.exe` durante SFC/DISM | A ação aparece como "interrompida" e não é repetida |
+| Privilégios (híbrido) | Instalar; abrir o app sem "como administrador"; fazer uma leitura e uma operação | Sensores completos pelo monitor; cada operação abre UAC e a confirmação "Zeno: confirmar operação de administrador"; "Não" ou UAC negado não altera nada |
+| Sem monitor | Apagar `\Zeno\Monitor-<SID>` no Agendador e abrir o app | Aviso "Configuração incompleta"; "Concluir configuração" recria a tarefa com UAC e reconecta |
+| Correção com IA | Aprovar uma ação de risco | Auxiliar executa só ela; a correção continua depois sem novo UAC até a próxima ação que altera o sistema |
 
 ## 2. Build de release
 
@@ -97,13 +100,13 @@ Enquanto os itens 1 a 3 não existirem, não adicione o plugin com chave vazia: 
 
 | Situação | Comportamento | Dados |
 |---|---|---|
-| Instalação limpa | NSIS por máquina (`installMode: perMachine`) em `C:\Program Files\Zeno`; UAC | Cria `%LOCALAPPDATA%\Zeno` na primeira execução |
-| Atualização sobre versão anterior | Rodar o instalador novo; ele oferece fechar o Zeno aberto | `%LOCALAPPDATA%\Zeno` (banco `zeno.db`, `settings.json`, `aikey.bin`, logs, histórico de ações) é **preservado**. Migração de configurações automática (ex.: execução automática da IA revogada com aviso) |
+| Instalação limpa | NSIS por máquina (`installMode: perMachine`) em `C:\Program Files\Zeno`; UAC. O gancho cria a tarefa do monitor para quem instalou | Cria `%LOCALAPPDATA%\Zeno` na primeira execução |
+| Atualização sobre versão anterior | Rodar o instalador novo; ele oferece fechar o Zeno aberto e encerra o monitor. Vindo de uma versão que exigia administrador: a tarefa de início automático `Zeno` (elevada) vira `HKCU\...\Run` e o monitor é criado | `%LOCALAPPDATA%\Zeno` (banco `zeno.db`, `settings.json`, `aikey.bin`, logs, histórico de ações) é **preservado**. Migração de configurações automática (ex.: execução automática da IA revogada com aviso) |
 | Desinstalação | Painel "Aplicativos" → Zeno | `%LOCALAPPDATA%\Zeno` e `%ProgramData%\Zeno\secure` **não** são apagados. Pelo template NSIS do Tauri, a opção "apagar dados do app" usa a pasta do identificador (`com.zeno.monitor`), não `Zeno`: confirmar na VM. Remova à mão se quiser |
 
-**Atenção:** desinstalar com uma limpeza de DDU **agendada** deixa a política do Windows Update
-(`ExcludeWUDriversInQualityUpdate`) ligada e o RunOnce/Modo Seguro configurados. Cancele a limpeza no app antes
-de desinstalar. Um hook de desinstalação para isso faz parte do plano em `ARQUITETURA-PRIVILEGIOS.md`.
+A desinstalação (gancho `app/src-tauri/windows/hooks.nsh`) remove as tarefas `\Zeno\Monitor-*`, cancela uma
+limpeza de DDU **agendada** que ainda não rodou (política do Windows Update, RunOnce, Modo Seguro) e apaga o
+início automático da conta de quem desinstala. Não testado em VM ainda.
 
 ### Teste de atualização (VM)
 
