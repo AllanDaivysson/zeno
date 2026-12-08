@@ -44,6 +44,8 @@ public class RecoverySafetyTests
         Assert.Equal(RecoveryStatus.RecentExists, r.Status);
         Assert.True(r.Ok);
         Assert.Contains("não criou um ponto novo", r.Message);
+        Assert.Contains("08/12/2026", r.Message);
+        Assert.Contains("alterações feitas depois", r.Message);
     }
 
     [Fact]
@@ -51,6 +53,15 @@ public class RecoverySafetyTests
     {
         Assert.Equal(RecoveryStatus.Failed, RestorePoint.Evaluate(0, Now.AddDays(-5), Now.AddDays(-5), Now).Status);
         Assert.Equal(RecoveryStatus.Failed, RestorePoint.Evaluate(0, null, null, Now).Status);
+    }
+
+    [Fact]
+    public void Falha_na_leitura_anterior_nao_confunde_ponto_velho_com_ponto_novo()
+    {
+        var attempt = Now;
+        var stale = RestorePoint.Evaluate(0, null, Now.AddHours(-2), attempt, Now);
+        Assert.Equal(RecoveryStatus.Failed, stale.Status);
+        Assert.False(stale.Ok);
     }
 
     // ------------------------------------------------------------------ aprovação e consentimento
@@ -115,6 +126,31 @@ public class RecoverySafetyTests
     {
         var p = Pending();
         Assert.Equal("invalid_params", Assert.Throws<ServiceException>(() => FixService.ApplyDecision(p, true, withoutRestorePoint: true)).Code);
+    }
+
+    [Fact]
+    public void Ponto_reaproveitado_exige_consentimento_separado_antes_de_continuar()
+    {
+        var p = Pending();
+        p.Approved = true;
+        p.NeedsRecentRestoreConsent = true;
+        var ex = Assert.Throws<ServiceException>(() => FixService.ApplyDecision(p, true, false));
+        Assert.Equal("consent_required", ex.Code);
+        Assert.False(p.AcceptRecentRestorePoint);
+        FixService.ApplyDecision(p, true, false, acceptRecentRestorePoint: true);
+        Assert.True(p.AcceptRecentRestorePoint);
+        Assert.False(p.NeedsRecentRestoreConsent);
+    }
+
+    [Fact]
+    public void Recusa_de_ponto_reaproveitado_bloqueia_a_acao()
+    {
+        var p = Pending();
+        p.Approved = true;
+        p.NeedsRecentRestoreConsent = true;
+        FixService.ApplyDecision(p, false, false);
+        Assert.False(p.AcceptRecentRestorePoint);
+        Assert.False(p.Approved);
     }
 
     [Fact]

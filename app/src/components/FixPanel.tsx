@@ -53,7 +53,8 @@ function ApprovalBox({ run, step }: { run: FixRun; step: FixStep }) {
   const [busy, setBusy] = useState<'yes' | 'no' | null>(null);
   const [accepted, setAccepted] = useState(false);
   const risk = riskInfo(step.risk);
-  const noRecovery = !!step.recoveryWarning;
+  const reusedRestorePoint = !!step.reusedRestorePoint;
+  const noRecovery = !!step.recoveryWarning && !reusedRestorePoint;
   const answer = async (approved: boolean): Promise<void> => {
     setBusy(approved ? 'yes' : 'no');
     try {
@@ -62,6 +63,7 @@ function ApprovalBox({ run, step }: { run: FixRun; step: FixStep }) {
         actionId: step.actionId,
         approved,
         ...(noRecovery && approved ? { withoutRestorePoint: true } : {}),
+        ...(reusedRestorePoint && approved ? { acceptRecentRestorePoint: true } : {}),
       });
     } catch (e) {
       toast(errorMessage(e), true);
@@ -71,21 +73,21 @@ function ApprovalBox({ run, step }: { run: FixRun; step: FixStep }) {
   };
   const consentId = `consent-${step.actionId}`;
   return (
-    <div className={`callout ${noRecovery || risk.level === 'critical' ? 'danger' : 'warn'} approval`}>
+    <div className={`callout ${noRecovery || reusedRestorePoint || risk.level === 'critical' ? 'danger' : 'warn'} approval`}>
       <ShieldAlert size={18} />
       <div className="grow">
-        <b>{noRecovery ? 'Sem ponto de restauração: confirme se quer continuar mesmo assim.' : risk.approval}</b>
-        {noRecovery ? <div>{step.recoveryWarning}</div> : null}
+        <b>{noRecovery ? 'Sem ponto de restauração: confirme se quer continuar mesmo assim.' : reusedRestorePoint ? 'Confirme o uso do ponto de restauração existente.' : risk.approval}</b>
+        {noRecovery || reusedRestorePoint ? <div>{step.recoveryWarning}</div> : null}
         <div className="help">Por que a IA quer fazer isso: {step.detail || 'a IA não explicou. Na dúvida, recuse.'}</div>
-        {noRecovery ? (
+        {noRecovery || reusedRestorePoint ? (
           <label className="row" htmlFor={consentId} style={{ marginTop: 8, gap: 8, alignItems: 'flex-start' }}>
             <input id={consentId} type="checkbox" checked={accepted} onChange={(e) => setAccepted(e.target.checked)} />
-            <span>Entendo que, se algo der errado, pode não haver como voltar atrás automaticamente.</span>
+            <span>{noRecovery ? 'Entendo que, se algo der errado, pode não haver como voltar atrás automaticamente.' : 'Entendo que restaurar esse ponto também pode desfazer alterações feitas depois da data indicada.'}</span>
           </label>
         ) : null}
         <div className="row" style={{ marginTop: 10 }}>
-          <Btn variant="primary" busy={busy === 'yes'} disabled={busy != null || (noRecovery && !accepted)} onClick={() => void answer(true)}>
-            <ThumbsUp size={14} /> {noRecovery ? 'Continuar sem ponto de restauração' : 'Permitir'}
+          <Btn variant="primary" busy={busy === 'yes'} disabled={busy != null || ((noRecovery || reusedRestorePoint) && !accepted)} onClick={() => void answer(true)}>
+            <ThumbsUp size={14} /> {noRecovery ? 'Continuar sem ponto de restauração' : reusedRestorePoint ? 'Usar este ponto de restauração' : 'Permitir'}
           </Btn>
           <Btn busy={busy === 'no'} disabled={busy != null} onClick={() => void answer(false)}>
             <ThumbsDown size={14} /> Recusar

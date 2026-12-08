@@ -37,6 +37,30 @@ public sealed class FixTools
 {
     public const string ExplanationProp = "explanation";
 
+    private static readonly IReadOnlyDictionary<string, (string Title, string Reason, string[] Steps, string Safety)> ManualActions =
+        new Dictionary<string, (string, string, string[], string)>(StringComparer.Ordinal)
+        {
+            ["test_ram_sticks"] = ("Testar os módulos de memória", "Ajuda a identificar se um módulo de RAM está causando as falhas.",
+                ["Desligue o computador e desconecte-o da tomada.", "Se souber abrir o gabinete com segurança, teste um módulo por vez; caso contrário, peça ajuda técnica.", "Anote se o erro acontece com algum módulo específico."],
+                "Não abra o gabinete se não tiver experiência. Nunca remova peças com o PC ligado ou conectado à tomada."),
+            ["check_gpu_seating"] = ("Conferir a conexão da placa de vídeo", "Uma conexão física instável pode causar travamentos e falhas gráficas.",
+                ["Desligue o computador e desconecte-o da tomada.", "Se souber fazer isso com segurança, confira se a placa está bem encaixada e se os cabos de alimentação estão firmes.", "Se não tiver experiência, procure assistência técnica."],
+                "Não abra o gabinete com o PC ligado ou conectado à tomada."),
+            ["clean_pc"] = ("Verificar poeira e ventilação", "Poeira ou ventilação obstruída pode elevar as temperaturas.",
+                ["Desligue o computador e desconecte-o da tomada.", "Verifique se as entradas e saídas de ar estão desobstruídas.", "Se for limpar o interior, use assistência técnica ou siga as orientações do fabricante."],
+                "Não use líquidos nem toque nos componentes com o computador ligado."),
+            ["check_cables"] = ("Conferir cabos externos", "Um cabo frouxo pode causar desconexões ou falhas intermitentes.",
+                ["Desligue o computador.", "Confira visualmente os cabos de energia, vídeo e rede e reconecte apenas os que estiverem frouxos."],
+                "Não force conectores. Desconecte o cabo de energia antes de mexer em cabos internos."),
+            ["seek_hardware_service"] = ("Procurar avaliação técnica", "Os dados sugerem uma possível falha física que precisa de inspeção especializada.",
+                ["Guarde o resumo desta correção.", "Entre em contato com um técnico ou com o fabricante do componente."],
+                "Não abra o equipamento se isso puder afetar sua segurança ou garantia."),
+        };
+
+    public static IReadOnlyCollection<string> ManualActionIds => ManualActions.Keys.ToArray();
+    public static (string Title, string Reason, string[] Steps, string Safety) GetManualAction(string id) =>
+        ManualActions.TryGetValue(id, out var action) ? action : throw new ToolInputException("Ação manual não permitida.");
+
     private static Dictionary<string, ToolProp> P(params (string Name, ToolProp Spec)[] props)
     {
         var d = new Dictionary<string, ToolProp>();
@@ -97,8 +121,8 @@ public sealed class FixTools
 
         // ---- pessoa
         new("request_manual_action", ToolKind.Manual, RiskLevel.Info, ToolEffects.None,
-            "Pede ao usuário uma ação física ou manual de interface gráfica (ex.: testar um pente de RAM por vez, reencaixar a placa de vídeo, limpar a poeira, atualizar a BIOS pelo utilitário do fabricante). NUNCA peça para digitar comandos (terminal, PowerShell, registro). Pausa até a pessoa responder: done, cant ou skipped + observação.",
-            "Ação manual", P(("title", Str("Título curto.", 120)), ("steps", ToolProp.StrArray("Passos numerados, simples.", 15, 400)), ("reason", Str("Por que isso é necessário.", 600)), ("safety", Str("Aviso de segurança (ex.: desligue da tomada antes de abrir o gabinete).", 400)))),
+            "Pede uma ação manual de um catálogo fechado. Escolha apenas action_id; as instruções são locais e revisadas pelo Zeno.",
+            "Ação manual", P(("action_id", Enum("Ação permitida", ManualActions.Keys.ToArray())))),
         new("finish", ToolKind.Finish, RiskLevel.Info, ToolEffects.None, "Encerra a correção com o resumo final. Chame sempre ao terminar.", "Resumo final",
             P(("summary_markdown", Str("Resumo em Markdown pt-BR: o que foi feito, o que foi encontrado e o resultado.", 8000)), ("fixed", ToolProp.Bool("true se o problema provavelmente foi resolvido.")), ("next_steps", ToolProp.StrArray("Próximos passos recomendados.", 10, 300)))),
     };
@@ -217,20 +241,22 @@ public sealed class FixTools
                 RequireAdmin();
                 // sfc escreve em UTF-16 quando a saída é redirecionada.
                 var r = await Proc.RunAsync(Proc.SystemExe("sfc.exe"), ["/scannow"], TimeSpan.FromMinutes(45), ct, Encoding.Unicode).ConfigureAwait(false);
-                return $"Código de saída: {r.ExitCode}{(r.TimedOut ? " (tempo limite)" : "")}\n" + Proc.Tail(CleanProgress(r.Output), 6000);
+                return RepairResult("SFC", r);
             }
 
             case "run_dism_restorehealth":
             {
                 RequireAdmin();
                 var r = await Proc.RunAsync(Proc.SystemExe("dism.exe"), ["/Online", "/Cleanup-Image", "/RestoreHealth"], TimeSpan.FromMinutes(60), ct, Oem).ConfigureAwait(false);
-                return $"Código de saída: {r.ExitCode}{(r.TimedOut ? " (tempo limite)" : "")}\n" + Proc.Tail(CleanProgress(r.Output), 6000);
+                return RepairResult("DISM", r);
             }
 
             case "run_chkdsk_scan":
             {
                 RequireAdmin();
                 var r = await Proc.RunAsync(Proc.SystemExe("chkdsk.exe"), ["C:", "/scan"], TimeSpan.FromMinutes(60), ct, Oem).ConfigureAwait(false);
+                if (r.TimedOut) throw new ServiceException("timeout", "CHKDSK excedeu o limite de tempo. Resultado inconclusivo; não inicie outro reparo até verificar o estado do disco.\n" + Proc.Tail(CleanProgress(r.Output), 4000));
+                if (r.ExitCode is < 0 or > 3) throw new ServiceException("command_failed", $"CHKDSK terminou com código inesperado {r.ExitCode}.\n" + Proc.Tail(CleanProgress(r.Output), 4000));
                 return $"Código de saída: {r.ExitCode} (0 = sem erros; 1 = erros corrigidos; 2 = limpeza recomendada; 3 = erros não corrigidos)\n" + Proc.Tail(CleanProgress(r.Output), 6000);
             }
 
@@ -286,11 +312,10 @@ public sealed class FixTools
             case "schedule_chkdsk_repair":
             {
                 RequireAdmin();
-                var id = _actions.Begin("ai", "fix.schedule_chkdsk_repair", "IA: agendar reparo do disco C:", null, null);
                 // Marca o volume como "sujo": o autochk roda chkdsk /f no próximo boot (equivale a chkdsk C: /f agendado).
-                var o = await Proc.RunCheckedAsync(Proc.SystemExe("fsutil.exe"), ["dirty", "set", "C:"], TimeSpan.FromSeconds(30), ct, "Agendar o reparo do disco").ConfigureAwait(false);
-                _actions.Complete(id, "Agendado para o próximo boot.");
-                return "Reparo do disco C: agendado para o próximo boot. " + o.Trim();
+                return await _actions.RunAsync("ai", "fix.schedule_chkdsk_repair", "IA: agendar reparo do disco C:", null, null,
+                    async () => await Proc.RunCheckedAsync(Proc.SystemExe("fsutil.exe"), ["dirty", "set", "C:"], TimeSpan.FromSeconds(30), ct, "Agendar o reparo do disco").ConfigureAwait(false),
+                    o => "Reparo do disco C: agendado para o próximo boot. " + o.Trim()).ConfigureAwait(false);
             }
 
             case "disable_startup_item":
@@ -299,13 +324,19 @@ public sealed class FixTools
             case "reset_network_stack":
             {
                 RequireAdmin();
-                var id = _actions.Begin("ai", "fix.reset_network_stack", "IA: redefinir a pilha de rede", null, null);
                 var netsh = Proc.SystemExe("netsh.exe");
-                var a = await Proc.RunAsync(netsh, ["winsock", "reset"], TimeSpan.FromMinutes(2), ct, Oem).ConfigureAwait(false);
-                var b = await Proc.RunAsync(netsh, ["int", "ip", "reset"], TimeSpan.FromMinutes(2), ct, Oem).ConfigureAwait(false);
-                var msg = $"winsock reset: código {a.ExitCode}; int ip reset: código {b.ExitCode}. Reinicie o PC para concluir.";
-                _actions.Complete(id, msg);
-                return msg + "\n" + Proc.Tail(a.Output + b.Output, 2000);
+                return await _actions.RunAsync("ai", "fix.reset_network_stack", "IA: redefinir a pilha de rede", null, null, async () =>
+                {
+                    var a = await Proc.RunAsync(netsh, ["winsock", "reset"], TimeSpan.FromMinutes(2), ct, Oem).ConfigureAwait(false);
+                    string first;
+                    try { first = RepairResult("Winsock reset", a); }
+                    catch (ServiceException ex) { throw new ServiceException(ex.Code, "O reset Winsock não foi confirmado; a redefinição TCP/IP não foi executada. Verifique a rede antes de repetir. " + ex.Message, ex); }
+                    var b = await Proc.RunAsync(netsh, ["int", "ip", "reset"], TimeSpan.FromMinutes(2), ct, Oem).ConfigureAwait(false);
+                    string second;
+                    try { second = RepairResult("Redefinição TCP/IP", b); }
+                    catch (ServiceException ex) { throw new ServiceException(ex.Code, "Winsock foi redefinido, mas o reset TCP/IP não foi confirmado. A rede pode estar parcialmente alterada; reinicie e verifique a conectividade antes de repetir. " + ex.Message, ex); }
+                    return first + "\n" + second;
+                }, x => x + "\nReinicie o PC para concluir.").ConfigureAwait(false);
             }
 
             case "restart_computer":
@@ -379,6 +410,18 @@ public sealed class FixTools
             if (c != 0) return c;
         }
         return 0;
+    }
+
+    internal static string RepairResult(string operation, Proc.Result r)
+    {
+        var output = Proc.Tail(CleanProgress(r.Output), 6000);
+        if (r.TimedOut)
+            throw new ServiceException("timeout", $"{operation} excedeu o limite de tempo. O resultado é inconclusivo e pode haver alterações parciais; "
+                + (r.ProcessStopped == true ? "o processo foi encerrado. " : "o Windows não confirmou que o processo encerrou; verifique se ainda está em execução. ")
+                + "Verifique o estado antes de tentar novamente.\n" + output);
+        if (r.ExitCode != 0)
+            throw new ServiceException("command_failed", $"{operation} terminou com código {r.ExitCode}; o Zeno não confirmou sucesso.\n{output}");
+        return $"{operation} terminou com código 0.\n{output}";
     }
 
     /// <summary>Remove linhas de progresso repetidas ("Verificação 23% concluída") que só ocupam espaço.</summary>

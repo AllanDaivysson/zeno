@@ -36,6 +36,10 @@ public sealed class FixStep
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? RecoveryWarning { get; set; }
 
+    /// <summary>Indica que a confirmação é para reutilizar um ponto antigo, e não para prosseguir sem ponto.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? ReusedRestorePoint { get; set; }
+
     public required string State { get; set; }
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -102,6 +106,10 @@ internal sealed class PendingTool
 
     /// <summary>Ação crítica parada por falta de ponto de restauração, aguardando consentimento explícito.</summary>
     public bool NeedsRecoveryConsent { get; set; }
+
+    /// <summary>Consentimento específico para reutilizar um ponto anterior às alterações atuais.</summary>
+    public bool NeedsRecentRestoreConsent { get; set; }
+    public bool AcceptRecentRestorePoint { get; set; }
 
     /// <summary>A pessoa consentiu explicitamente em executar SEM ponto de restauração.</summary>
     public bool ConsentWithoutRecovery { get; set; }
@@ -260,21 +268,21 @@ public sealed class FixService
     /// Consentimento explícito para executar uma ação crítica SEM ponto de restauração. Só vale quando o serviço pediu
     /// esse consentimento (a criação falhou); aprovar sem ele nesse estado é recusado.
     /// </param>
-    public object Approve(string runId, string actionId, bool approved, bool withoutRestorePoint = false)
+    public object Approve(string runId, string actionId, bool approved, bool withoutRestorePoint = false, bool acceptRecentRestorePoint = false)
     {
         var s = Load(runId) ?? throw new ServiceException("not_found", "Execução não encontrada.");
         if (IsFinal(s.Run.Status)) throw new ServiceException("already_decided", "Esta correção já terminou.");
         var p = s.Pending.FirstOrDefault(x => x.Id == actionId) ?? throw new ServiceException("not_found", "Ação não encontrada ou já decidida.");
         var def = FixTools.Find(p.Name);
         if (def?.Kind == ToolKind.Manual) throw new ServiceException("invalid_params", "Use fix.manualDone para ações manuais.");
-        ApplyDecision(p, approved, withoutRestorePoint);
+        ApplyDecision(p, approved, withoutRestorePoint, acceptRecentRestorePoint);
         Save(s, emit: false);
         Kick(runId);
         return new { ok = true };
     }
 
     /// <summary>Regras da decisão (testáveis sem banco).</summary>
-    internal static void ApplyDecision(PendingTool p, bool approved, bool withoutRestorePoint)
+    internal static void ApplyDecision(PendingTool p, bool approved, bool withoutRestorePoint, bool acceptRecentRestorePoint = false)
     {
         if (p.Result != null || p.StartedAt != null) throw new ServiceException("already_decided", "Essa ação já foi executada ou respondida.");
         if (p.NeedsRecoveryConsent)
@@ -287,8 +295,18 @@ public sealed class FixService
             else p.Approved = false;
             return;
         }
+        if (p.NeedsRecentRestoreConsent)
+        {
+            if (approved && !acceptRecentRestorePoint)
+                throw new ServiceException("consent_required", "Confirme que aceita reutilizar o ponto de restauração anterior.");
+            p.NeedsRecentRestoreConsent = false;
+            if (approved) p.AcceptRecentRestorePoint = true;
+            else p.Approved = false;
+            return;
+        }
         if (p.Approved != null) throw new ServiceException("already_decided", "Essa ação já foi decidida.");
         if (withoutRestorePoint) throw new ServiceException("invalid_params", "Esta ação não está aguardando consentimento sem ponto de restauração.");
+        if (acceptRecentRestorePoint) throw new ServiceException("invalid_params", "Esta ação não está aguardando confirmação de ponto reaproveitado.");
         p.Approved = approved;
     }
 
@@ -357,7 +375,25 @@ public sealed class FixService
     public void ResumeAll()
     {
         foreach (var s in LoadWhere("WHERE status IN ('running','waiting_approval','waiting_manual')"))
+        {
+            bool scrubbed = false;
+            foreach (var p in s.Pending.Where(p => p.Name == "request_manual_action" && !p.Input.TryGetProperty("action_id", out _)))
+            {
+                p.Result = "Instrução manual antiga bloqueada após atualização. Inicie uma nova correção para obter uma ação do catálogo local.";
+                p.IsError = true;
+                var step = s.Run.Steps.FirstOrDefault(x => x.ActionId == p.Id);
+                if (step != null)
+                {
+                    step.Title = "Ação manual antiga bloqueada";
+                    step.Detail = "O conteúdo manual de uma versão anterior foi removido por segurança.";
+                    step.State = "failed";
+                    step.Output = p.Result;
+                }
+                scrubbed = true;
+            }
+            if (scrubbed) Save(s);
             Kick(s.Run.RunId);
+        }
     }
 
     private static bool IsFinal(string status) => status is "done" or "failed" or "cancelled";
@@ -399,7 +435,13 @@ public sealed class FixService
         }
         catch (OperationCanceledException)
         {
-            if (s != null && !IsFinal(s.Run.Status)) Finish(s, "cancelled", "Correção interrompida pelo usuário.");
+            if (s != null && !IsFinal(s.Run.Status))
+            {
+                bool uncertain = s.Pending.Any(p => p.StartedAt != null && p.Result == null);
+                Finish(s, "cancelled", uncertain
+                    ? "Correção cancelada. Uma ação do Windows pode ter sido parcialmente aplicada; verifique o estado antes de tentar novamente."
+                    : "Correção interrompida pelo usuário.");
+            }
         }
         catch (ServiceException ex)
         {
@@ -522,6 +564,13 @@ public sealed class FixService
                 }
                 continue;
             }
+            if (p.Approved == false)
+            {
+                p.Result = "O usuário RECUSOU esta ação. Não tente de novo; siga com alternativas ou peça uma ação manual.";
+                if (step != null) step.State = "rejected";
+                Save(s);
+                continue;
+            }
             if (needsApproval)
             {
                 if (p.Approved == null)
@@ -530,13 +579,6 @@ public sealed class FixService
                     s.Run.Status = "waiting_approval";
                     Save(s);
                     return true;
-                }
-                if (p.Approved == false)
-                {
-                    p.Result = "O usuário RECUSOU esta ação. Não tente de novo; siga com alternativas ou peça uma ação manual.";
-                    if (step != null) step.State = "rejected";
-                    Save(s);
-                    continue;
                 }
             }
 
@@ -564,6 +606,20 @@ public sealed class FixService
                 });
                 Save(s);
                 gate = RiskPolicy.Gate(p.Risk, def.ChangesSystem, s.Recovery, p.RecoveryRetried || !rp.Ok, p.ConsentWithoutRecovery);
+            }
+            // Pontos reaproveitados podem desfazer alterações feitas desde sua data; aprovação comum não basta.
+            if (def.ChangesSystem && s.Recovery == RecoveryStatus.RecentExists && !p.AcceptRecentRestorePoint)
+            {
+                p.NeedsRecentRestoreConsent = true;
+                if (step != null)
+                {
+                    step.State = "pending_approval";
+                    step.ReusedRestorePoint = true;
+                    step.RecoveryWarning = s.RecoveryMessage ?? "Um ponto anterior será usado. A restauração pode desfazer alterações posteriores a essa data.";
+                }
+                s.Run.Status = "waiting_approval";
+                Save(s);
+                return true;
             }
             if (gate == RecoveryGate.NeedsConsent)
             {
@@ -605,6 +661,14 @@ public sealed class FixService
             {
                 ok = false;
                 output = ex.Message;
+            }
+            catch (Proc.ProcessCancelledException ex)
+            {
+                ok = false;
+                output = InterruptedResult + (ex.ProcessStopped
+                    ? " O processo foi encerrado após o cancelamento; os efeitos parciais ainda precisam ser verificados."
+                    : " O Windows não confirmou que o processo encerrou; verifique se ele continua em execução.")
+                    + (string.IsNullOrWhiteSpace(ex.Output) ? "" : "\nSaída parcial:\n" + Proc.Tail(ex.Output, 3000));
             }
             catch (ServiceException ex)
             {
@@ -833,7 +897,8 @@ public sealed class FixService
             var step = new FixStep
             {
                 ActionId = tu.ID, Time = Iso.Now(), Kind = def.Kind == ToolKind.Manual ? "manual" : "action", Tool = tu.Name,
-                Title = def.Kind == ToolKind.Manual && input.TryGetProperty("title", out var tt) && tt.ValueKind == JsonValueKind.String ? tt.GetString()! : def.TitlePt,
+                Title = def.Kind == ToolKind.Manual && input.TryGetProperty("action_id", out var actionId) && actionId.ValueKind == JsonValueKind.String
+                    ? FixTools.GetManualAction(actionId.GetString()!).Title : def.Kind == ToolKind.Manual ? "Ação manual indisponível" : def.TitlePt,
                 Detail = def.Kind == ToolKind.Manual ? ManualDetail(input) : explanation,
                 Risk = def.Kind == ToolKind.Manual ? null : RiskPolicy.Wire(pending.Risk),
                 State = "running",
@@ -848,20 +913,16 @@ public sealed class FixService
         Save(s);
     }
 
-    /// <summary>Checklist da ação manual em Markdown (passos numerados + motivo + aviso de segurança).</summary>
+    /// <summary>Instruções manuais vêm exclusivamente do catálogo local; conteúdo da IA não vira instrução.</summary>
     private static string ManualDetail(JsonElement input)
     {
-        string Get(string n) => input.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()!.Trim() : "";
+        if (!input.TryGetProperty("action_id", out var actionId) || actionId.ValueKind != JsonValueKind.String)
+            return "Esta ação manual pertence a uma versão anterior do Zeno e foi bloqueada por segurança. Inicie uma nova correção para receber instruções atuais.";
+        var action = FixTools.GetManualAction(actionId.GetString()!);
         var sb = new StringBuilder();
-        var reason = Get("reason");
-        if (reason.Length > 0) sb.AppendLine(reason).AppendLine();
-        if (input.TryGetProperty("steps", out var st) && st.ValueKind == JsonValueKind.Array)
-        {
-            int i = 1;
-            foreach (var e in st.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String)) sb.AppendLine($"{i++}. {e.GetString()}");
-        }
-        var safety = Get("safety");
-        if (safety.Length > 0) sb.AppendLine().AppendLine("⚠️ " + safety);
+        sb.AppendLine(action.Reason).AppendLine();
+        for (int i = 0; i < action.Steps.Length; i++) sb.AppendLine($"{i + 1}. {action.Steps[i]}");
+        sb.AppendLine().AppendLine("⚠️ " + action.Safety);
         return sb.ToString().Trim();
     }
 }

@@ -8,7 +8,13 @@ namespace Zeno.Service.Util;
 /// <summary>Execução de ferramentas do Windows (sem shell) com saída capturada, tempo limite e cancelamento.</summary>
 public static class Proc
 {
-    public sealed record Result(int ExitCode, string Output, bool TimedOut);
+    public sealed record Result(int ExitCode, string Output, bool TimedOut, bool? ProcessStopped = null);
+
+    public sealed class ProcessCancelledException(string output, bool stopped) : OperationCanceledException("A operação foi cancelada.")
+    {
+        public string Output { get; } = output;
+        public bool ProcessStopped { get; } = stopped;
+    }
 
     public static string SystemExe(string name) => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), name);
 
@@ -73,19 +79,26 @@ public static class Proc
             }
             catch (OperationCanceledException)
             {
+                bool stopped = false;
                 try
                 {
                     proc.Kill(entireProcessTree: true);
+                    stopped = proc.HasExited || proc.WaitForExit(5000);
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
                 {
+                    try { stopped = proc.HasExited; } catch (InvalidOperationException) { }
                 }
-                ct.ThrowIfCancellationRequested();
+                // Aguarda o dreno final da saída sem transformar cancelamento em sucesso.
+                try { proc.WaitForExit(1000); } catch (InvalidOperationException) { }
+                string partial;
+                lock (gate) partial = sb.ToString();
+                if (ct.IsCancellationRequested) throw new ProcessCancelledException(partial, stopped);
                 timedOut = true;
             }
             string output;
             lock (gate) output = sb.ToString();
-            return new Result(timedOut ? -1 : proc.ExitCode, output, timedOut);
+            return new Result(timedOut ? -1 : proc.ExitCode, output, timedOut, timedOut ? proc.HasExited : null);
         }
     }
 

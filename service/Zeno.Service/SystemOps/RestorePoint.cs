@@ -26,6 +26,7 @@ public static class RestorePoint
     {
         try
         {
+            var attemptStartedUtc = DateTime.UtcNow;
             var before = LatestUtc();
             var scope = new ManagementScope(@"\\.\root\default");
             scope.Connect();
@@ -36,7 +37,7 @@ public static class RestorePoint
             inParams["EventType"] = 100;
             using var outParams = cls.InvokeMethod("CreateRestorePoint", inParams, null);
             uint rv = Convert.ToUInt32(outParams["ReturnValue"], CultureInfo.InvariantCulture);
-            var r = Evaluate(rv, before, rv == 0 ? LatestUtc() : null, DateTime.UtcNow);
+            var r = Evaluate(rv, before, rv == 0 ? LatestUtc() : null, attemptStartedUtc, DateTime.UtcNow);
             Log.Info($"Ponto de restauração: {r.Status} (código {rv}).");
             return r;
         }
@@ -68,6 +69,9 @@ public static class RestorePoint
     /// caso contrário → falhou (Proteção do Sistema desligada ou o Windows recusou).
     /// </summary>
     internal static RestorePointResult Evaluate(uint rv, DateTime? beforeUtc, DateTime? afterUtc, DateTime nowUtc)
+        => Evaluate(rv, beforeUtc, afterUtc, beforeUtc ?? nowUtc, nowUtc);
+
+    internal static RestorePointResult Evaluate(uint rv, DateTime? beforeUtc, DateTime? afterUtc, DateTime attemptStartedUtc, DateTime nowUtc)
     {
         if (rv != 0)
         {
@@ -78,11 +82,12 @@ public static class RestorePoint
                 _ => $"Não foi possível criar o ponto de restauração (código {rv}).",
             });
         }
-        if (afterUtc != null && (beforeUtc == null || afterUtc > beforeUtc))
+        bool newPoint = afterUtc != null && (beforeUtc is { } before ? afterUtc > before : afterUtc >= attemptStartedUtc.AddSeconds(-2));
+        if (newPoint)
             return new RestorePointResult(RecoveryStatus.Created, "Ponto de restauração criado.");
         if (beforeUtc is { } b && nowUtc - b < WindowsThrottle && nowUtc >= b)
             return new RestorePointResult(RecoveryStatus.RecentExists,
-                $"O Windows não criou um ponto novo porque já existe um recente (de {b.ToLocalTime():dd/MM HH:mm}); é esse ponto que será usado para desfazer. Alterações feitas depois dele também seriam desfeitas.");
+                $"O Windows não criou um ponto novo porque já existe um recente (de {b.ToLocalTime():dd/MM/yyyy HH:mm:ss}, horário local); esse ponto será usado para desfazer. A restauração também pode desfazer alterações feitas depois dessa data.");
         return new RestorePointResult(RecoveryStatus.Failed, "O Windows não criou o ponto de restauração. Verifique se a Proteção do Sistema está ativada para a unidade C:.");
     }
 

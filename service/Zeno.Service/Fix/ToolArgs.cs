@@ -75,7 +75,6 @@ public static partial class ToolArgs
             if (!input.TryGetProperty(name, out var v)) throw new ToolInputException($"Parâmetro \"{name}\" ausente.");
             Check(name, spec, v);
         }
-        if (def.Name == "request_manual_action") CheckManual(input);
     }
 
     private static void Check(string name, ToolProp spec, JsonElement v)
@@ -119,38 +118,6 @@ public static partial class ToolArgs
 
     private static string Trim(string s) => s.Length > 40 ? s[..40] + "…" : s;
 
-    // ------------------------------------------------------------------ ações manuais
-
-    /// <summary>
-    /// Comandos de terminal/registro/boot que a IA NÃO pode pedir para a pessoa digitar: seria um terminal por procuração.
-    /// Passos manuais são físicos ou de interface (abrir Configurações, reencaixar a placa, limpar poeira...).
-    /// </summary>
-    [GeneratedRegex(@"(?ix)
-        \b(powershell|pwsh|cmd(\.exe)?\s*/[ck]|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin)\b
-      | \breg(\.exe)?\s+(add|delete|import|load)\b
-      | \b(bcdedit|diskpart|bootrec|takeown|icacls|cacls|vssadmin|wmic|schtasks|sc(\.exe)?\s+(delete|config|create|stop))\b
-      | \bformat(\.com)?\s+[a-z]:
-      | \b(del|erase)\s+(/[a-z]\s+)*[a-z]:\\
-      | \b(rd|rmdir)\s+/s\b
-      | \bnet\s+(user|localgroup)\b
-      | \b(Set-ExecutionPolicy|Invoke-WebRequest|Invoke-Expression|iex|iwr|Start-Process|Remove-Item)\b
-      | \b(curl|wget)\s+(-|https?://)
-      | \bhttps?://(?!([a-z0-9-]+\.)*(microsoft|windows|nvidia|amd|intel)\.com\b)
-    ")]
-    private static partial Regex CommandLike();
-
-    public static bool LooksLikeCommand(string text) => CommandLike().IsMatch(text);
-
-    private static void CheckManual(JsonElement input)
-    {
-        var texts = new List<string>();
-        foreach (var n in new[] { "title", "reason", "safety" })
-            if (input.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String) texts.Add(v.GetString()!);
-        if (input.TryGetProperty("steps", out var st) && st.ValueKind == JsonValueKind.Array)
-            texts.AddRange(st.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString()!));
-        if (input.TryGetProperty("steps", out var st2) && st2.ValueKind == JsonValueKind.Array && st2.GetArrayLength() == 0)
-            throw new ToolInputException("A ação manual precisa de pelo menos um passo.");
-        if (texts.Any(LooksLikeCommand))
-            throw new ToolInputException("Ações manuais não podem pedir para o usuário executar comandos (terminal, PowerShell, registro, bcdedit, diskpart etc.) nem abrir links fora dos sites oficiais. Use as ferramentas do Zeno ou descreva passos físicos/de interface gráfica.");
-    }
+    // Ações manuais são identificadores de um catálogo local. Texto gerado pela IA não é convertido em
+    // instrução operacional nem exibido como checklist executável.
 }

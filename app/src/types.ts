@@ -255,6 +255,7 @@ export interface FixStep {
   risk?: FixRisk;
   /** ação crítica parada por falta de ponto de restauração: pedir consentimento explícito */
   recoveryWarning?: string;
+  reusedRestorePoint?: boolean;
   state: FixStepState;
   output?: string;
 }
