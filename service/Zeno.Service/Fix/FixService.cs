@@ -135,8 +135,21 @@ public sealed class FixService
     private readonly Dictionary<string, CancellationTokenSource> _cts = new();
     private readonly CancellationToken _shutdown;
 
-    public FixService(IMessageSink sink, SettingsStore settings, CrashService crashes, SystemInfoProvider sys, FixTools tools, Health.HealthService health, string dbPath, CancellationToken shutdown)
+    /// <summary>
+    /// false no monitor (pipe acessível a qualquer programa da conta): só ferramentas de leitura rodam; ações que
+    /// alteram o sistema esperam a aprovação feita pelo auxiliar elevado (UAC + confirmação nativa).
+    /// </summary>
+    private readonly bool _allowMutations;
+
+    /// <summary>Auxiliar elevado: a única ação que pode alterar o sistema neste processo (a que foi confirmada).</summary>
+    private string? _onlyActionId;
+
+    /// <summary>Auxiliar elevado: não chama a IA; o monitor retoma o laço (<see cref="Resume"/>).</summary>
+    public bool SingleActionMode { get; init; }
+
+    public FixService(IMessageSink sink, SettingsStore settings, CrashService crashes, SystemInfoProvider sys, FixTools tools, Health.HealthService health, string dbPath, CancellationToken shutdown, bool allowMutations = true)
     {
+        _allowMutations = allowMutations;
         _sink = sink;
         _settings = settings;
         _crashes = crashes;
@@ -401,6 +414,43 @@ public sealed class FixService
 
     private void Kick(string runId) => _ = Task.Run(() => PumpAsync(runId));
 
+    /// <summary>
+    /// Auxiliar elevado: aplica a aprovação e roda o laço NESTE processo até a próxima espera (ou o fim).
+    /// O processo encerra em seguida; o monitor só mostra o estado gravado.
+    /// </summary>
+    public async Task<object> ApproveAndRunAsync(string runId, string actionId, bool withoutRestorePoint, bool acceptRecentRestorePoint)
+    {
+        var s = Load(runId) ?? throw new ServiceException("not_found", "Execução não encontrada.");
+        if (IsFinal(s.Run.Status)) throw new ServiceException("already_decided", "Esta correção já terminou.");
+        var p = s.Pending.FirstOrDefault(x => x.Id == actionId) ?? throw new ServiceException("not_found", "Ação não encontrada ou já decidida.");
+        if (FixTools.Find(p.Name)?.Kind == ToolKind.Manual) throw new ServiceException("invalid_params", "Use fix.manualDone para ações manuais.");
+        if (!SingleActionMode) throw new InvalidOperationException("ApproveAndRunAsync só no auxiliar.");
+        _onlyActionId = actionId;
+        ApplyDecision(p, true, withoutRestorePoint, acceptRecentRestorePoint);
+        Save(s, emit: false);
+        await PumpAsync(runId).ConfigureAwait(false);
+        return new { ok = true };
+    }
+
+    /// <summary>Monitor: continua o laço depois que o auxiliar executou uma ação (estado vem do banco).</summary>
+    public object Resume(string runId)
+    {
+        var s = Load(runId) ?? throw new ServiceException("not_found", "Execução não encontrada.");
+        if (!IsFinal(s.Run.Status)) Kick(runId);
+        return new { ok = true };
+    }
+
+    /// <summary>Recusa (não altera nada; pode rodar no monitor, sem UAC).</summary>
+    public object Reject(string runId, string actionId) => Approve(runId, actionId, approved: false);
+
+    /// <summary>Título e explicação da ação, para a confirmação nativa do auxiliar.</summary>
+    public (string Title, string? Detail, string? Risk)? Describe(string runId, string actionId)
+    {
+        var s = Load(runId);
+        var step = s?.Run.Steps.FirstOrDefault(x => x.ActionId == actionId && x.Kind == "action");
+        return step == null ? null : (step.Title, step.Detail, step.Risk);
+    }
+
     // ================================================================== laço
 
     private async Task PumpAsync(string runId)
@@ -425,6 +475,13 @@ public sealed class FixService
                     bool blocked = await ProcessPendingAsync(s, ct).ConfigureAwait(false);
                     if (blocked || IsFinal(s.Run.Status)) return;
                     continue;
+                }
+                if (SingleActionMode)
+                {
+                    // Auxiliar: ação confirmada feita; a conversa com a IA continua no monitor, sem privilégio.
+                    s.Run.Status = "running";
+                    Save(s);
+                    return;
                 }
                 await CallModelAsync(s, ct).ConfigureAwait(false);
                 if (IsFinal(s.Run.Status)) return;
@@ -571,6 +628,16 @@ public sealed class FixService
                 if (step != null) step.State = "rejected";
                 Save(s);
                 continue;
+            }
+            // Monitor: nada que altere o Windows roda aqui, nem com aprovação antiga nem em modo automático.
+            if ((!_allowMutations || (SingleActionMode && p.Id != _onlyActionId)) && p.Risk != RiskLevel.Info)
+            {
+                // Aprovação gravada por um auxiliar que caiu antes de executar: vale pedir de novo.
+                if (!p.NeedsRecoveryConsent && !p.NeedsRecentRestoreConsent) p.Approved = null;
+                if (step != null) step.State = "pending_approval";
+                s.Run.Status = "waiting_approval";
+                Save(s);
+                return true;
             }
             if (needsApproval)
             {

@@ -19,6 +19,33 @@ if (args.Contains("--dump-sensors"))
     return 0;
 }
 
+// Instalador/desinstalador (NSIS, elevado): tarefa do monitor.
+if (args.Contains("--install-task") || args.Contains("--uninstall-task"))
+{
+    Log.Init(Path.Combine(AppPaths.DataDir(), "logs"), stderr: false);
+    try
+    {
+        if (args.Contains("--install-task")) Zeno.Service.SystemOps.MonitorTask.Install(AppContext.BaseDirectory);
+        else Log.Info($"Tarefas do monitor removidas: {Zeno.Service.SystemOps.MonitorTask.UninstallAll()}.");
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Log.Error("Tarefa do monitor", ex);
+        return 1;
+    }
+}
+
+ServiceMode mode;
+try
+{
+    mode = MethodPolicy.Parse(args);
+}
+catch (ArgumentException)
+{
+    return 2;
+}
+
 // Páginas de código OEM (saída de chkdsk/dism/netsh).
 Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
@@ -40,9 +67,35 @@ TaskScheduler.UnobservedTaskException += (_, e) =>
 };
 
 var presentMon = GameCaptureService.ResolvePresentMon(args);
-Log.Info($"Zeno.Service {ServiceHost.Version} iniciando (admin: {Native.IsAdministrator()}, dados: {dataDir}, PresentMon: {presentMon ?? "não encontrado"})");
+Log.Info($"Zeno.Service {ServiceHost.Version} iniciando (modo: {mode}, admin: {Native.IsAdministrator()}, dados: {dataDir}, PresentMon: {presentMon ?? "não encontrado"})");
 
-var host = new ServiceHost(protocolOut, dataDir, presentMon);
+if (mode == ServiceMode.Operation)
+{
+    protocolOut.Dispose();
+    return await OperationMode.RunAsync(args, dataDir, presentMon).ConfigureAwait(false);
+}
+
+if (mode == ServiceMode.Monitor && args.Contains("--pipe"))
+{
+    protocolOut.Dispose();
+    var pipeSink = new SwitchableSink();
+    var monitorHost = new ServiceHost(pipeSink, dataDir, presentMon, ServiceMode.Monitor);
+    monitorHost.Start();
+    try
+    {
+        await PipeHost.RunMonitorAsync(monitorHost.Router, pipeSink, AppContext.BaseDirectory,
+            image => PipeHost.IsTrustedUi(image, AppContext.BaseDirectory), CancellationToken.None).ConfigureAwait(false);
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        // Outro processo já tem o nome do pipe (outro monitor, ou alguém tentando se passar por ele).
+        Log.Warn("Monitor não iniciado: o pipe já existe. " + ex.GetType().Name);
+    }
+    monitorHost.Dispose();
+    return 0;
+}
+
+var host = new ServiceHost(protocolOut, dataDir, presentMon, mode);
 host.Start();
 
 using var stdin = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));

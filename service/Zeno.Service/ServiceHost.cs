@@ -46,8 +46,11 @@ public sealed class ServiceHost : IDisposable
         typeof(ServiceHost).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0]
         ?? typeof(ServiceHost).Assembly.GetName().Version?.ToString() ?? "0.0.0";
 
-    public ServiceHost(IMessageSink sink, string dataDir, string? presentMonPath)
+    public ServiceMode Mode { get; }
+
+    public ServiceHost(IMessageSink sink, string dataDir, string? presentMonPath, ServiceMode mode = ServiceMode.Full)
     {
+        Mode = mode;
         _sink = sink;
         _settings = new SettingsStore(dataDir);
         _db = new Database(Path.Combine(dataDir, "zeno.db"));
@@ -69,10 +72,17 @@ public sealed class ServiceHost : IDisposable
         _speed = new SpeedTest(sink, _db);
         _routes = new Routes.RouteService(sink, _db);
         var tools = new FixTools(_crashes, _sys, _db, _health, _gpu, _startup, _actions);
-        _fix = new FixService(sink, _settings, _crashes, _sys, tools, _health, dbPath, _shutdown.Token);
-        Router = new Router(sink, _shutdown.Token);
+        _fix = new FixService(sink, _settings, _crashes, _sys, tools, _health, dbPath, _shutdown.Token, allowMutations: mode != ServiceMode.Monitor)
+        {
+            SingleActionMode = mode == ServiceMode.Operation,
+        };
+        Router = new Router(sink, _shutdown.Token, mode);
         Register();
     }
+
+    /// <summary>Texto da confirmação nativa do auxiliar para esta requisição.</summary>
+    public string DescribeOperation(string method, System.Text.Json.JsonElement? prms) =>
+        OperationPrompt.Build(method, prms, (run, act) => _fix.Describe(run, act), id => _actions.Find(id)?.Title);
 
     public void Start()
     {
@@ -225,10 +235,27 @@ public sealed class ServiceHost : IDisposable
 
         r.Register("fix.start", async ctx =>
             await _fix.StartAsync(ctx.GetString("crashId") ?? throw new ServiceException("invalid_params", "Informe o crashId."), ctx.Cancellation).ConfigureAwait(false));
-        r.Register("fix.approve", ctx => _fix.Approve(Req(ctx, "runId"), Req(ctx, "actionId"),
-            ctx.GetBool("approved") ?? throw new ServiceException("invalid_params", "Informe approved (true/false)."),
-            ctx.GetBool("withoutRestorePoint") ?? false,
-            ctx.GetBool("acceptRecentRestorePoint") ?? false));
+        if (Mode == ServiceMode.Operation)
+        {
+            // Auxiliar elevado: aprova e executa aqui mesmo; recusar é por fix.reject (sem UAC).
+            r.Register("fix.approve", async ctx =>
+            {
+                if (ctx.GetBool("approved") != true) throw new ServiceException("invalid_params", "Para recusar, use fix.reject.");
+                return await _fix.ApproveAndRunAsync(Req(ctx, "runId"), Req(ctx, "actionId"),
+                    ctx.GetBool("withoutRestorePoint") ?? false, ctx.GetBool("acceptRecentRestorePoint") ?? false).ConfigureAwait(false);
+            });
+        }
+        else
+        {
+            r.Register("fix.approve", ctx => _fix.Approve(Req(ctx, "runId"), Req(ctx, "actionId"),
+                ctx.GetBool("approved") ?? throw new ServiceException("invalid_params", "Informe approved (true/false)."),
+                ctx.GetBool("withoutRestorePoint") ?? false,
+                ctx.GetBool("acceptRecentRestorePoint") ?? false));
+        }
+        r.Register("fix.reject", ctx => _fix.Reject(Req(ctx, "runId"), Req(ctx, "actionId")));
+        r.Register("fix.resume", ctx => _fix.Resume(Req(ctx, "runId")));
+        r.Register("app.installMonitor", async ctx =>
+            await Task.Run(() => SystemOps.MonitorTask.Install(AppContext.BaseDirectory), ctx.Cancellation).ConfigureAwait(false));
         r.Register("fix.manualDone", ctx => _fix.ManualDone(Req(ctx, "runId"), Req(ctx, "actionId"), Req(ctx, "result"), ctx.GetString("note")));
         r.Register("fix.cancel", ctx => _fix.Cancel(Req(ctx, "runId")));
         r.Register("fix.get", ctx => _fix.Get(Req(ctx, "runId")));

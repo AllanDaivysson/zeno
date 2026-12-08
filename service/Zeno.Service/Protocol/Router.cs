@@ -225,11 +225,15 @@ public sealed class Router
     private readonly CancellationToken _shutdown;
     private int _inFlight;
 
-    public Router(IMessageSink sink, CancellationToken shutdown = default)
+    public Router(IMessageSink sink, CancellationToken shutdown = default, ServiceMode mode = ServiceMode.Full)
     {
         _sink = sink;
         _shutdown = shutdown;
+        Mode = mode;
     }
+
+    /// <summary>Modo do processo: decide quais métodos podem rodar aqui (<see cref="MethodPolicy"/>).</summary>
+    public ServiceMode Mode { get; }
 
     public int InFlight => Volatile.Read(ref _inFlight);
 
@@ -279,6 +283,15 @@ public sealed class Router
         if (!_handlers.TryGetValue(method, out var handler))
         {
             SendError(id, "method_not_found", $"Método desconhecido: {method}.");
+            return Task.CompletedTask;
+        }
+
+        if (!MethodPolicy.IsAllowed(Mode, method))
+        {
+            SendError(id, Mode == ServiceMode.Monitor ? "privileged_required" : "not_allowed_here",
+                Mode == ServiceMode.Monitor
+                    ? "Esta operação altera o Windows e precisa da confirmação do administrador (UAC). Ela não pode ser feita pelo monitor."
+                    : "Este processo só executa operações de administrador confirmadas.");
             return Task.CompletedTask;
         }
 

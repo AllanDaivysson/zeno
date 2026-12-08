@@ -84,9 +84,9 @@ public class ConsentTests
         // (e em Consent.Methods) ou ser justificado como exceção.
         var src = File.ReadAllText(Path.Combine(FindRepo(), "service", "Zeno.Service", "ServiceHost.cs"));
         var registered = System.Text.RegularExpressions.Regex.Matches(src, @"r\.Register\(""([a-zA-Z.]+)""").Select(m => m.Groups[1].Value).ToHashSet();
-        string[] mutating = ["drivers.install", "gpu.installVersion", "gpu.ddu.run", "system.restart", "health.memtest.schedule", "gamemode.apply", "net.dns.set", "actions.undo"];
+        string[] mutating = ["drivers.install", "gpu.installVersion", "gpu.ddu.run", "system.restart", "health.memtest.schedule", "gamemode.apply", "net.dns.set", "actions.undo", "app.installMonitor"];
         // Exceções justificadas: reversíveis e de efeito local pequeno, já confirmadas pela interface ou pelo fluxo próprio.
-        string[] exempt = ["startup.setEnabled", "rtss.setEnabled", "gamemode.revert", "gpu.ddu.cancel", "gpu.ddu.prepare", "settings.set", "fix.approve", "fix.start", "fix.cancel", "fix.manualDone", "routes.forget", "games.start", "games.stop"];
+        string[] exempt = ["startup.setEnabled", "rtss.setEnabled", "gamemode.revert", "gpu.ddu.cancel", "gpu.ddu.prepare", "settings.set", "fix.approve", "fix.start", "fix.cancel", "fix.manualDone", "fix.reject", "fix.resume", "routes.forget", "games.start", "games.stop"];
         foreach (var m in mutating)
         {
             Assert.Contains(m, registered);
@@ -98,7 +98,7 @@ public class ConsentTests
         Assert.True(unknown.Count == 0, "Métodos sem classificação de consentimento: " + string.Join(", ", unknown));
     }
 
-    private static string FindRepo()
+    internal static string FindRepo()
     {
         var d = new DirectoryInfo(AppContext.BaseDirectory);
         while (d != null && !Directory.Exists(Path.Combine(d.FullName, "service", "Zeno.Service"))) d = d.Parent;

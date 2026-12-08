@@ -22,6 +22,7 @@ public static class Consent
         ["gamemode.apply"] = "Altera configurações do Windows e pode fechar programas abertos (trabalho não salvo é perdido).",
         ["net.dns.set"] = "Troca o DNS dos adaptadores de rede; a conexão pode cair por alguns segundos.",
         ["actions.undo"] = "Desfaz uma alteração anterior do Zeno, restaurando o estado gravado antes dela.",
+        ["app.installMonitor"] = "Cria a tarefa do Windows que inicia o monitor do Zeno (só leitura) ao entrar no Windows.",
     };
 
     /// <summary>Métodos com parâmetro createRestorePoint (padrão true).</summary>
